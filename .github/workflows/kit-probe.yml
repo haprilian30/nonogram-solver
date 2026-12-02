@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
 
+permissions:
+  contents: write
+
 jobs:
   probe:
     runs-on: ubuntu-latest
@@ -12,43 +15,80 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Fetch the kit
+      - name: Read the kit
         run: |
           curl -sSL "https://make.fun/c/nonogram-solver-01-run-20261202/kit" -o /tmp/kit.tar.gz
-          mkdir -p /tmp/kit
+          mkdir -p /tmp/kit .probe
           tar xzf /tmp/kit.tar.gz -C /tmp/kit
-          ls /tmp/kit
-      - name: Generator header, the puzzle format
-        run: |
-          K=/tmp/kit/nonogram-solver-01-run-20261202-kit
-          echo "=== program/generator ==="
-          ls "$K/program/generator"
-          head -80 "$K"/program/generator/subject/generate.mjs 2>/dev/null || head -80 "$K"/program/generator/*.mjs 2>/dev/null || true
-          echo "=== starter ==="
-          ls "$K/starter"
-          head -80 "$K"/starter/*
-      - name: One practice puzzle, verbatim
-        run: |
-          K=/tmp/kit/nonogram-solver-01-run-20261202-kit
-          ls "$K/practice/input" | head
-          ls "$K/practice/reference" | head
-          f=$(find "$K/practice/input" -name puzzle.txt | sort | head -1)
-          echo "path: $f"
-          head -40 "$f"
-          echo "=== head -1 of every practice puzzle ==="
-          for f in $(find "$K/practice/input" -name puzzle.txt | sort); do echo "$f :: $(head -1 "$f")"; done
-          echo "=== reference answer head ==="
-          r=$(find "$K/practice/reference" -type f | sort | head -1); echo "$r"; head -5 "$r"
+          K=$(ls -d /tmp/kit/*/ | head -1)
+          K=${K%/}
+          R=.probe/report.md
+          {
+            echo "# kit report"
+            echo
+            echo "## tree"
+            echo '```'
+            find "$K" -maxdepth 2 | sed "s|$K|KIT|" | sort
+            echo '```'
+            echo
+            echo "## generator: the puzzle format"
+            echo '```js'
+            find "$K/program/generator" -name '*.mjs' | sort | head -3 | while read -r f; do
+              echo "--- $f"
+              head -60 "$f"
+            done
+            echo '```'
+            echo
+            echo "## starter"
+            echo '```'
+            find "$K/starter" -type f | while read -r f; do echo "--- $(basename "$f")"; cat "$f"; done
+            echo '```'
+            echo
+            echo "## practice instances"
+            echo '```'
+            for f in $(find "$K/practice/input" -name puzzle.txt | sort); do
+              echo "$(echo "$f" | sed "s|$K/practice/input/||") :: $(head -1 "$f") :: $(wc -l < "$f") lines"
+            done
+            echo '```'
+            echo
+            echo "## one practice puzzle, first 60 lines"
+            echo '```'
+            f=$(find "$K/practice/input" -name puzzle.txt | sort | head -1)
+            head -60 "$f"
+            echo '```'
+            echo
+            echo "## practice reference, first 6 lines"
+            echo '```'
+            find "$K/practice/reference" -type f | sort | head -1 | while read -r r; do head -6 "$r"; done
+            echo '```'
+            echo
+            echo "## scorer"
+            echo '```js'
+            find "$K/program/scorer" -name '*.ts' | sort | head -2 | while read -r f; do echo "--- $f"; head -70 "$f"; done
+            echo '```'
+          } > "$R"
+          wc -l "$R"
       - name: CLI surface
         run: |
-          K=/tmp/kit/nonogram-solver-01-run-20261202-kit
-          node --version
-          ls "$K/cli"
-          cd "$K" && node cli/makefun.mjs --help 2>&1 | head -60 || true
-          echo "=== grade-local ==="
-          cd "$K" && node cli/makefun.mjs grade-local --help 2>&1 | head -60 || true
-          echo "=== rules ==="
-          ls "$K/rules"
-          head -60 "$K"/rules/* 2>/dev/null || true
-      - name: Fail on purpose so the log is readable
-        run: exit 1
+          WS=$(pwd)
+          K=$(ls -d /tmp/kit/*/ | head -1)
+          cd "$K"
+          {
+            echo
+            echo "## cli"
+            echo '```'
+            ls cli
+            node cli/makefun.mjs --help 2>&1 | head -40
+            echo '--- grade-local'
+            node cli/makefun.mjs grade-local --help 2>&1 | head -40
+            echo '```'
+          } >> "$WS/.probe/report.md" 2>&1 || true
+          wc -l "$WS/.probe/report.md"
+      - name: Commit what we learned
+        run: |
+          git config user.name "kit-probe"
+          git config user.email "kit-probe@users.noreply.github.com"
+          git add .probe/report.md
+          git diff --cached --quiet && echo "no change" && exit 0
+          git commit -m "probe: the kit's puzzle format, starter and cli"
+          git push

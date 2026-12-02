@@ -1,0 +1,49 @@
+name: kit-probe
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Fetch the kit
+        run: |
+          curl -sSL "https://make.fun/c/nonogram-solver-01-run-20261202/kit" -o kit.tar.gz
+          ls -l kit.tar.gz
+          tar xzf kit.tar.gz
+          pwd
+          ls -la
+      - name: Generator header, the puzzle format
+        run: |
+          echo "=== tree ==="
+          find . -maxdepth 3 -type d | sort | head -40
+          echo "=== generate.mjs head ==="
+          head -70 generator/subject/generate.mjs
+          echo "=== draw.ts head ==="
+          head -50 generator/draw.ts
+      - name: One practice puzzle, verbatim
+        run: |
+          p=$(find . -path '*/practice*' -name puzzle.txt | sort | head -1)
+          echo "path: $p"
+          head -80 "$p"
+          echo "=== lines ==="
+          wc -l "$p"
+          echo "=== sizes of every practice instance ==="
+          find . -path '*/practice*' -name puzzle.txt | sort | while read -r f; do echo "$f $(head -1 "$f")"; done
+      - name: CLI surface
+        run: |
+          node --version
+          ls cli
+          node cli/makefun.mjs --help 2>&1 | head -80 || true
+          echo "=== grade-local ==="
+          node cli/makefun.mjs grade-local --help 2>&1 | head -80 || true
+          echo "=== starter ==="
+          ls -la starter 2>/dev/null || true
+          head -60 starter/main.ts 2>/dev/null || true
+      - name: Fail on purpose so the log is readable
+        run: exit 1

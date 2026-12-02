@@ -1,0 +1,73 @@
+name: grade
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  practice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: The kit's practice set
+        run: |
+          curl -sSL "https://make.fun/c/nonogram-solver-01-run-20261202/kit" -o /tmp/kit.tar.gz
+          mkdir -p /tmp/kit
+          tar xzf /tmp/kit.tar.gz -C /tmp/kit
+          K=$(ls -d /tmp/kit/*/ | head -1)
+          echo "KIT=$K" >> "$GITHUB_ENV"
+          sudo mkdir -p /input /output
+          sudo chown -R "$USER":"$USER" /input /output
+          cp -r "${K%/}/practice/input/." /input/
+          ls /input
+      - name: Solve the set, once, timed
+        run: |
+          mkdir -p .probe
+          {
+            echo "# practice grade"
+            echo
+            echo '```'
+            /usr/bin/time -f "wall %e s" node main.ts
+            echo "exit $?"
+            echo '```'
+            echo
+            echo "## what the clues say"
+            echo '```'
+            node tools/check.mjs /input /output
+            echo "exit $?"
+            echo '```'
+            echo
+            echo "## against the kit's reference answers"
+            echo '```'
+            K=${KIT%/}
+            diff_count=0
+            for d in /output/*/; do
+              id=$(basename "$d")
+              ref="$K/practice/reference/$id/solution.txt"
+              [ -f "$ref" ] || ref=$(find "$K/practice/reference" -name "$id*" -type f | head -1)
+              if [ -n "$ref" ] && [ -f "$ref" ]; then
+                if cmp -s "$ref" "$d/solution.txt"; then echo "$id same as the planted grid"; else echo "$id differs from the planted grid"; fi
+              fi
+            done
+            echo '```'
+            echo
+            echo "## sizes"
+            echo '```'
+            du -b main.ts tools/check.mjs | sort -k2
+            echo '```'
+          } > .probe/grade.md 2>&1
+          sed -n '1,80p' .probe/grade.md
+      - name: Commit the grade
+        run: |
+          git config user.name "grade"
+          git config user.email "grade@users.noreply.github.com"
+          git add .probe/grade.md
+          git diff --cached --quiet && echo "no change" && exit 0
+          git commit -m "grade: the practice set, solved and checked"
+          git push

@@ -20,12 +20,8 @@ const UND = 0;
 const EMPTY = 1;
 const FILLED = 2;
 
-// Work units for the whole set; a unit is one state of one line's DP.  The
-// brief gives the whole set one wall of 60 seconds, and a unit costs the DP
-// work it names, so this ledger is the run's seconds: at the pace the
-// practice grader measured, 18e9 units is about 29 s, with room to spare if
-// the grading machine is slower.
-const TOTAL = 18000000000;
+// Work units for the whole set; a unit is one state of one line's DP.
+const TOTAL = 12000000000;
 
 // Probing runs in tiers.  The cheap tier tries every open cell against its own
 // two lines only, which refutes a value for the price of two line solves; the
@@ -314,8 +310,18 @@ const DIRTY: number[] = [];
 // what a branch or a refuted probe needs: only the lines a changed cell
 // crosses can have moved.  Every line solved here leaves its arrangement count
 // in p.cnt, and at a fixpoint those are current: a line whose cells moved is
-// queued again before the fixpoint is reached.
-function propagate(p: Puzzle, b: Uint8Array, budget: Budget, seeds: number[] | null): number {
+// queued again before the fixpoint is reached.  With `store` false -- a probe
+// trial or another throwaway grid -- nothing is stored: a discarded grid is
+// more decided than the real one, and its counts would sit in p.cnt as floors
+// that are lower than the truth, which is how a branch once picked a line
+// worth millions of arrangements and spent a whole ledger on them.
+function propagate(
+  p: Puzzle,
+  b: Uint8Array,
+  budget: Budget,
+  seeds: number[] | null,
+  store: boolean,
+): number {
   const total = p.h + p.w;
   if (INQ.length < total) INQ = new Uint8Array(total);
   const inq = INQ;
@@ -340,9 +346,9 @@ function propagate(p: Puzzle, b: Uint8Array, budget: Budget, seeds: number[] | n
     inq[k] = 0;
     CHANGED.length = 0;
     let r: number;
-    if (k < p.h) r = line(b, p.rowIdx[k], p.rows[k], p.w, budget, CHANGED, p.sRow[k]);
-    else r = line(b, p.colIdx[k - p.h], p.cols[k - p.h], p.h, budget, CHANGED, p.sCol[k - p.h]);
-    if (LCOK) {
+    if (k < p.h) r = line(b, p.rowIdx[k], p.rows[k], p.w, budget, CHANGED, store ? p.sRow[k] : null);
+    else r = line(b, p.colIdx[k - p.h], p.cols[k - p.h], p.h, budget, CHANGED, store ? p.sCol[k - p.h] : null);
+    if (store && LCOK) {
       p.cnt[k] = LC;
       if (k < p.h) p.satR[k] = SAT ? 1 : 0;
       else p.satC[k - p.h] = SAT ? 1 : 0;
@@ -481,13 +487,13 @@ function probePassRun(p: Puzzle, b: Uint8Array, budget: Budget, cells: number[],
     if (deep) {
       const f = b.slice();
       f[at] = FILLED;
-      fillRef = propagate(p, f, budget, seeds) < 0;
+      fillRef = propagate(p, f, budget, seeds, false) < 0;
       if (!budget.left()) return progress;
       emptyRef = false;
       if (!fillRef) {
         const e = b.slice();
         e[at] = EMPTY;
-        emptyRef = propagate(p, e, budget, seeds) < 0;
+        emptyRef = propagate(p, e, budget, seeds, false) < 0;
         if (!budget.left()) return progress;
       }
     } else {
@@ -699,16 +705,23 @@ class Arranger {
     for (let i = 0; i < this.n; i++) out[i] = this.mark[i] !== 0 ? this.mark[i] : this.snap[i];
     return true;
   }
+
+  // The line's arrangement count as this walk's own table sees it -- fresh,
+  // never the possibly stale count the scan stored.
+  total(): number {
+    return this.ca[0];
+  }
 }
 
 // 1 solved, 0 given up, -1 contradiction
 function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: number[] | null): number {
   if (depth > 0) DIAG_NODES++;
   if (depth > DIAG_MAXD) DIAG_MAXD = depth;
+  const probeCap = Math.floor((budget.cap * PROBE_CAP_NUM) / 100);
   let start = seeds;
   let sc: Scan | null = null;
   for (;;) {
-    const r = propagate(p, b, budget, start);
+    const r = propagate(p, b, budget, start, true);
     start = null;
     if (r < 0) return -1;
     if (solved(p, b)) return 1;
@@ -718,7 +731,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       // The probing tiers stop once the board has paid its share's worth of
       // probing; what is left goes to the search.  Without the cap the tiers
       // trickle a cell a pass and the search never gets a turn.
-      if (budget.used - budget.start >= Math.floor((budget.cap * PROBE_CAP_NUM) / 100)) break;
+      if (budget.used - budget.start >= probeCap) break;
       // tier 1: every open cell against its own two lines
       const all = openCells(p, b, budget);
       if (all === null) return 0;
@@ -739,8 +752,10 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
         start = DIRTY.slice();
         continue;
       }
-      // tier 3: the tightest open cells against the whole board
-      const all2 = tightCells(p, b, budget, PROBE_CELLS_ROOT_ALL);
+      // tier 3: against the whole board -- every open cell on the smaller
+      // boards, where that is what finishes them; the tightest cells beyond,
+      // where a pass over all of them would outspend the run
+      const all2 = p.cells <= 2500 ? openCells(p, b, budget) : tightCells(p, b, budget, PROBE_CELLS_ROOT_ALL);
       if (all2 === null) return 0;
       DIRTY.length = 0;
       d = probePass(p, b, budget, all2, true);
@@ -763,7 +778,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
     }
     sc = scanLines(p, b, budget, PROBE_LINES_NODE, PROBE_CELLS_NODE);
     if (sc === null) return 0;
-    if (sc.count <= NODE_DEEP_GATE) {
+    if (sc.count <= NODE_DEEP_GATE && budget.used - budget.start < probeCap) {
       DIRTY.length = 0;
       d = probePass(p, b, budget, sc.cells, true);
       if (d < 0) return -1;
@@ -772,43 +787,17 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
         continue;
       }
     }
-    // A line worth many arrangements is a tree bomb: walking it one
-    // arrangement at a time is what blew the ledger on the big boards.  There
-    // the search branches on a cell instead -- two children, filled then
-    // empty -- after probing that cell deep once more, since a refutation
-    // here decides it outright and no subtree is paid for at all.
-    if ((sc as Scan).count > ARR_MAX) {
-      DIAG_CB++;
-      const bc = branchCell(p, b, budget);
-      if (bc === null) return 0;
-      DIRTY.length = 0;
-      d = probePass(p, b, budget, [bc.at], true);
-      if (d < 0) return -1;
-      if (d === 1) {
-        start = DIRTY.slice();
-        continue;
-      }
-      let gave = 0;
-      for (const val of [FILLED, EMPTY]) {
-        const copy = b.slice();
-        copy[bc.at] = val;
-        if (!budget.left()) return 0;
-        if (propagate(p, copy, budget, [bc.y, p.h + bc.x]) < 0) continue;
-        const r = search(p, copy, budget, depth + 1, [bc.y, p.h + bc.x]);
-        if (r === 1) {
-          b.set(copy);
-          return 1;
-        }
-        if (r === 0) gave = 1;
-      }
-      return gave ? 0 : -1;
-    }
     break;
   }
-  // A line worth a handful of arrangements is branched whole: every solution
-  // gives it one of them, so trying each in turn is complete, and fixing the
-  // line at a stroke propagates more than fixing one cell.
-  DIAG_LB++;
+  // Branch on the tightest line, and let the mode rest on the count the
+  // Arranger itself just computed from the grid as it stands: a stored count
+  // is only ever a floor, and branching on one that lies low is how a whole
+  // ledger once went to one line's arrangements.  With few arrangements every
+  // solution gives the line one of them, so trying each whole is complete and
+  // fixing the line at a stroke propagates far more than fixing one cell.
+  // With many, the search branches on a cell instead -- two children -- after
+  // probing that cell deep once more, since a refutation here decides it
+  // outright and no subtree is paid for at all.
   const k = (sc as Scan).line;
   const row = k < p.h;
   const idx = row ? p.rowIdx[k] : p.colIdx[k - p.h];
@@ -816,24 +805,56 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
   const n = row ? p.w : p.h;
   const arr = new Arranger(b, idx, blocks, n, budget);
   if (!arr.ok) return 0;
-  const vals = new Uint8Array(n);
-  for (;;) {
-    if (!arr.next(vals, budget)) return 0;
-    if (!budget.left()) return 0;
-    const copy = b.slice();
-    const cross: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const at = idx[i];
-      if (copy[at] !== vals[i]) {
-        copy[at] = vals[i];
-        if (row) cross.push(p.h + (at % p.w));
-        else cross.push((at / p.w) | 0);
+  if (arr.total() <= ARR_MAX) {
+    DIAG_LB++;
+    const vals = new Uint8Array(n);
+    for (;;) {
+      if (!arr.next(vals, budget)) return 0;
+      if (!budget.left()) return 0;
+      const copy = b.slice();
+      const cross: number[] = [];
+      for (let i = 0; i < n; i++) {
+        const at = idx[i];
+        if (copy[at] !== vals[i]) {
+          copy[at] = vals[i];
+          if (row) cross.push(p.h + (at % p.w));
+          else cross.push((at / p.w) | 0);
+        }
+      }
+      if (search(p, copy, budget, depth + 1, cross) === 1) {
+        b.set(copy);
+        return 1;
       }
     }
-    if (search(p, copy, budget, depth + 1, cross) === 1) {
-      b.set(copy);
-      return 1;
+  }
+  DIAG_CB++;
+  for (;;) {
+    const bc = branchCell(p, b, budget);
+    if (bc === null) return 0;
+    DIRTY.length = 0;
+    const d = probePass(p, b, budget, [bc.at], true);
+    if (d < 0) return -1;
+    if (d === 1) {
+      const r = propagate(p, b, budget, DIRTY.slice(), true);
+      if (r < 0) return -1;
+      if (solved(p, b)) return 1;
+      if (!budget.left()) return 0;
+      continue;
     }
+    let gave = 0;
+    for (const val of [FILLED, EMPTY]) {
+      const copy = b.slice();
+      copy[bc.at] = val;
+      if (!budget.left()) return 0;
+      if (propagate(p, copy, budget, [bc.y, p.h + bc.x], false) < 0) continue;
+      const r = search(p, copy, budget, depth + 1, [bc.y, p.h + bc.x]);
+      if (r === 1) {
+        b.set(copy);
+        return 1;
+      }
+      if (r === 0) gave = 1;
+    }
+    return gave ? 0 : -1;
   }
 }
 

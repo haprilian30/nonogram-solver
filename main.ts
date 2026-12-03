@@ -21,23 +21,25 @@ const EMPTY = 1;
 const FILLED = 2;
 
 // Work units for the whole set; a unit is one state of one line's DP.
-const TOTAL = 9000000000;
+const TOTAL = 12000000000;
 
 // Probing runs in tiers.  The cheap tier tries every open cell against its own
 // two lines only, which refutes a value for the price of two line solves; the
 // deep tier tries a value and propagates over the whole board, which is the
-// only way to see a board-wide refutation, and is priced accordingly -- so it
-// runs over the tightest lines first, and over every open cell only on the
-// smaller boards, where that is what finishes them.  The root probes through
-// every tier; a search node probes the tightest lines only, and branches when
-// probing stalls.
+// only way to see a board-wide refutation.  The root probes through every
+// tier, the last one over every open cell; a search node probes the tightest
+// lines cheap and then deep, and branches when probing stalls.
 const PROBE_LINES_ROOT = 8;
 const PROBE_CELLS_ROOT = 256;
-const PROBE_LINES_NODE = 3;
-const PROBE_CELLS_NODE = 96;
-const TRIALS_NODE = 24;
-const NODE_DEEP_GATE = 32; // a node probes deep only past this branch width
-const DEEP_ALL_MAX = 2500; // the every-cell deep tier's board-size cap
+const PROBE_LINES_NODE = 8;
+const PROBE_CELLS_NODE = 192;
+const PROBE_LINES_NODE_CHEAP = 3;
+const PROBE_CELLS_NODE_CHEAP = 96;
+
+// What the practice run spent where, printed to stderr after each instance.
+let DIAG_NODES = 0;
+let DIAG_MAXD = 0;
+let DIAG_PROBES = 0;
 
 type Puzzle = {
   w: number;
@@ -378,6 +380,7 @@ function openCells(p: Puzzle, b: Uint8Array, budget: Budget): number[] | null {
 // second value is skipped when the first is already refuted.
 // -1 contradiction, 0 nothing deduced, 1 a cell decided.
 function probePass(p: Puzzle, b: Uint8Array, budget: Budget, cells: number[], deep: boolean): number {
+  DIAG_PROBES++;
   let progress = 0;
   const ch: number[] = [];
   for (const at of cells) {
@@ -602,6 +605,8 @@ class Arranger {
 
 // 1 solved, 0 given up, -1 contradiction
 function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: number[] | null): number {
+  if (depth > 0) DIAG_NODES++;
+  if (depth > DIAG_MAXD) DIAG_MAXD = depth;
   let start = seeds;
   let sc: Scan | null = null;
   for (;;) {
@@ -632,23 +637,20 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
         start = DIRTY.slice();
         continue;
       }
-      // tier 3: every open cell against the whole board -- what finishes the
-      // smaller boards, and unaffordable beyond them
-      if (p.cells <= DEEP_ALL_MAX) {
-        const all2 = openCells(p, b, budget);
-        if (all2 === null) return 0;
-        DIRTY.length = 0;
-        d = probePass(p, b, budget, all2, true);
-        if (d < 0) return -1;
-        if (d === 1) {
-          start = DIRTY.slice();
-          continue;
-        }
+      // tier 3: every open cell against the whole board
+      const all2 = openCells(p, b, budget);
+      if (all2 === null) return 0;
+      DIRTY.length = 0;
+      d = probePass(p, b, budget, all2, true);
+      if (d < 0) return -1;
+      if (d === 1) {
+        start = DIRTY.slice();
+        continue;
       }
       break;
     }
     // a node: the tightest lines, cheap then deep, before branching
-    sc = scanLines(p, b, budget, PROBE_LINES_NODE, PROBE_CELLS_NODE);
+    sc = scanLines(p, b, budget, PROBE_LINES_NODE_CHEAP, PROBE_CELLS_NODE_CHEAP);
     if (sc === null) return 0;
     DIRTY.length = 0;
     d = probePass(p, b, budget, sc.cells, false);
@@ -657,14 +659,14 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       start = DIRTY.slice();
       continue;
     }
-    if (sc.count > NODE_DEEP_GATE) {
-      DIRTY.length = 0;
-      d = probePass(p, b, budget, sc.cells, true);
-      if (d < 0) return -1;
-      if (d === 1) {
-        start = DIRTY.slice();
-        continue;
-      }
+    sc = scanLines(p, b, budget, PROBE_LINES_NODE, PROBE_CELLS_NODE);
+    if (sc === null) return 0;
+    DIRTY.length = 0;
+    d = probePass(p, b, budget, sc.cells, true);
+    if (d < 0) return -1;
+    if (d === 1) {
+      start = DIRTY.slice();
+      continue;
     }
     break;
   }
@@ -789,6 +791,10 @@ function main(): void {
     console.log(
       `${item.id} ${p.w}x${p.h} units ${budget.used - budget.start} solved ${solved(p, b) ? 1 : 0} valid ${valid(p, b) ? 1 : 0}`,
     );
+    console.error(`# ${item.id} nodes ${DIAG_NODES} maxd ${DIAG_MAXD} probes ${DIAG_PROBES}`);
+    DIAG_NODES = 0;
+    DIAG_MAXD = 0;
+    DIAG_PROBES = 0;
   }
 }
 

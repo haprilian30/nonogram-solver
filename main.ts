@@ -17,7 +17,7 @@ const EMPTY = 1;
 const FILLED = 2;
 
 // Work units for the whole set; a unit is one state of one line's DP.
-const TOTAL = 800000000;
+const TOTAL = 2000000000;
 
 type Puzzle = {
   w: number;
@@ -497,12 +497,14 @@ function main(): void {
     work.push({ id, p });
     areaLeft += p.cells;
   }
-  // Each instance gets its share of the ledger by size up front, so a board
-  // that cannot be finished spends only its own share and the rest still run.
+  // Each instance gets its share of what is left, by size, so a board that
+  // cannot be finished spends only its own share and the rest still run; what
+  // an easy board leaves over flows on to the next.
   const ledger = new Budget(TOTAL, 0, TOTAL);
   for (const item of work) {
     const p = item.p;
-    const share = Math.max(2000000, Math.floor((TOTAL * p.cells) / Math.max(1, areaLeft)));
+    const left = Math.max(0, TOTAL - ledger.used);
+    const share = Math.floor((left * p.cells) / Math.max(1, areaLeft));
     areaLeft -= p.cells;
     const budget = new Budget(TOTAL, ledger.used, share);
     budget.used = ledger.used;

@@ -12,7 +12,7 @@ strategy.mjs
 ```
 ## its run
 ```
-exit 0 after 1 s
+exit 0 after 2 s
 ```
 ## what the clues say
 ```

@@ -4,10 +4,10 @@
 // solved by a counting DP: the exact number of arrangements still consistent
 // with the decided cells, and with it every cell all arrangements agree on.
 // The cells of the tightest lines are probed (a value that makes the whole
-// board impossible is refuted), and the search branches on the line with the
-// fewest arrangements, trying each arrangement whole -- fixing a line at a
-// stroke propagates far more than fixing one cell, and it is complete: every
-// solution gives that line one of its arrangements.  Every budget here counts
+// board impossible is refuted), and the search branches two ways on the cell
+// whose crossing lines are both tightest -- filled, then empty -- unless the
+// tightest line is worth only a handful of arrangements, in which case the
+// line is tried whole.  Every budget here counts
 // DP states, never a clock, so two runs on the same set do the same work and
 // write the same bytes.
 
@@ -365,6 +365,33 @@ function scanLines(p: Puzzle, b: Uint8Array, budget: Budget, wantLines: number, 
   return { line: lines[0], count: p.cnt[lines[0]], cells };
 }
 
+// The open cell whose two crossing lines are both tight: the fewest ways to
+// fill its row times the fewest ways to fill its column.  That product is the
+// search's rough branching factor at that cell, and the smallest of it is
+// where a two-way branch (filled, then empty) splits the board most evenly.
+function branchCell(p: Puzzle, b: Uint8Array, budget: Budget): { at: number; y: number; x: number } | null {
+  if (!budget.spend(p.cells + 64)) return null;
+  let at = -1;
+  let by = 0;
+  let bx = 0;
+  let bp = Infinity;
+  for (let y = 0; y < p.h; y++) {
+    const row = y * p.w;
+    const rc = p.cnt[y];
+    for (let x = 0; x < p.w; x++) {
+      if (b[row + x] !== UND) continue;
+      const pr = rc * p.cnt[p.h + x];
+      if (pr < bp) {
+        bp = pr;
+        at = row + x;
+        by = y;
+        bx = x;
+      }
+    }
+  }
+  return at < 0 ? null : { at, y: by, x: bx };
+}
+
 // Every open cell, in reading order.
 function openCells(p: Puzzle, b: Uint8Array, budget: Budget): number[] | null {
   if (!budget.spend(p.cells + 32)) return null;
@@ -668,10 +695,41 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       start = DIRTY.slice();
       continue;
     }
+    // A line worth many arrangements is a tree bomb: walking it one
+    // arrangement at a time is what blew the ledger on the big boards.  There
+    // the search branches on a cell instead -- two children, filled then
+    // empty -- after probing that cell deep once more, since a refutation
+    // here decides it outright and no subtree is paid for at all.
+    if ((sc as Scan).count > 8) {
+      const bc = branchCell(p, b, budget);
+      if (bc === null) return 0;
+      DIRTY.length = 0;
+      d = probePass(p, b, budget, [bc.at], true);
+      if (d < 0) return -1;
+      if (d === 1) {
+        start = DIRTY.slice();
+        continue;
+      }
+      let gave = 0;
+      for (const val of [FILLED, EMPTY]) {
+        const copy = b.slice();
+        copy[bc.at] = val;
+        if (!budget.left()) return 0;
+        if (propagate(p, copy, budget, [bc.y, p.h + bc.x]) < 0) continue;
+        const r = search(p, copy, budget, depth + 1, [bc.y, p.h + bc.x]);
+        if (r === 1) {
+          b.set(copy);
+          return 1;
+        }
+        if (r === 0) gave = 1;
+      }
+      return gave ? 0 : -1;
+    }
     break;
   }
-  // branch on the tightest line: every solution gives it one of its
-  // arrangements, so trying each in turn is complete
+  // A line worth a handful of arrangements is branched whole: every solution
+  // gives it one of them, so trying each in turn is complete, and fixing the
+  // line at a stroke propagates more than fixing one cell.
   const k = (sc as Scan).line;
   const row = k < p.h;
   const idx = row ? p.rowIdx[k] : p.colIdx[k - p.h];

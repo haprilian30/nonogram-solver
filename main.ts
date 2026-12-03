@@ -365,7 +365,8 @@ function deepProbe(p: Puzzle, b: Uint8Array, budget: Budget, limit: number): num
     if (tried >= limit || !budget.left()) return progress;
     tried++;
     const y = (at / p.w) | 0;
-    const seeds = [y, p.h + (at - y * p.w)];
+    const x = at - y * p.w;
+    const seeds = [y, p.h + x];
     const f = b.slice();
     f[at] = FILLED;
     const fillOk = propagate(p, f, budget, seeds) >= 0;
@@ -378,11 +379,11 @@ function deepProbe(p: Puzzle, b: Uint8Array, budget: Budget, limit: number): num
     if (!fillOk) {
       b[at] = EMPTY;
       progress = 1;
-      DIRTY.push(y, p.h + seeds[1]);
+      DIRTY.push(y, p.h + x);
     } else if (!emptyOk) {
       b[at] = FILLED;
       progress = 1;
-      DIRTY.push(y, p.h + seeds[1]);
+      DIRTY.push(y, p.h + x);
     }
   }
   return progress;

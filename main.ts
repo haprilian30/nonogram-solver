@@ -39,6 +39,8 @@ const PROBE_CELLS_NODE = 32;
 const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
 const ARR_MAX = 32; // branch by whole arrangements up to here, by cell beyond
+const RELAX_SWEEPS = 200; // divide-and-concur sweeps per attempt
+const RELAX_ATTEMPTS = 8; // perturbed restarts of the relaxation
 const NODE_DEEP_GATE = 512; // a node probes deep only up to this branch width
 const NODE_CHEAP_GATE = 1000000; // a node cheap-probes only up to this width
 const ROOT_PROBE_GATE = 1000000000; // the root skips probing past this width
@@ -95,6 +97,7 @@ class Scratch {
   GA: Float64Array = new Float64Array(0);
   GB: Float64Array = new Float64Array(0);
   GC: Float64Array = new Float64Array(0);
+  GI: Int32Array = new Int32Array(0); // the projection's back-pointers
   take(n: number, size: number): void {
     if (this.nf.length < n + 1) {
       this.nf = new Int32Array(n + 1);
@@ -104,6 +107,7 @@ class Scratch {
       this.GA = new Float64Array(size);
       this.GB = new Float64Array(size);
       this.GC = new Float64Array(size);
+      this.GI = new Int32Array(size);
     } else {
       this.GA.fill(0, 0, size);
       this.GB.fill(0, 0, size);
@@ -474,6 +478,175 @@ function tightCells(p: Puzzle, b: Uint8Array, budget: Budget, cap: number): numb
   return list.slice(0, cap).map((t) => t.at);
 }
 
+// The nearest arrangement: the 0/1 layout of one line that minimizes the
+// squared distance to the values the line's cells currently hold, decided
+// cells pinned exactly, written back in place.  Returns the largest move it
+// made.  The DP walks the same states as the counting solve -- blocks laid
+// after an empty cell, separator folded into the landing state -- so a
+// decided cell can never be laid against its own deduction.
+function projectInto(
+  vals: Float64Array,
+  idx: Int32Array,
+  blocks: number[],
+  n: number,
+  budget: Budget,
+): number {
+  const m = blocks.length;
+  const M = m + 1;
+  const W = n + 2;
+  const size = M * W;
+  if (!budget.spend(size * 3 + n * 3 + 8)) return 0;
+  const sc = SCRATCH;
+  sc.take(n, size);
+  const cost = sc.GA;
+  const sumFill = sc.GB; // prefix of (1 - t)^2 over the line's cells
+  const sumEmpty = sc.GC; // prefix of t^2
+  const pre = sc.GI;
+  cost.fill(Infinity, 0, size);
+  sumEmpty[0] = 0;
+  sumFill[0] = 0;
+  for (let k = 0; k < n; k++) {
+    const v = vals[idx[k]];
+    sumEmpty[k + 1] = sumEmpty[k] + v * v;
+    const f = 1 - v;
+    sumFill[k + 1] = sumFill[k] + f * f;
+  }
+  const emptyCost = (a: number, z: number) => sumEmpty[z] - sumEmpty[a];
+  const fillCost = (a: number, z: number) => sumFill[z] - sumFill[a];
+  const canEmpty = (i: number) => vals[idx[i]] !== 1; // not pinned filled
+  const spanFill = (a: number, z: number) => {
+    for (let k = a; k < z; k++) if (vals[idx[k]] === 0) return false;
+    return true;
+  };
+  cost[0] = 0;
+  let endCost = Infinity;
+  let endI = -1;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= m; j++) {
+      const v = cost[j * W + i];
+      if (v === Infinity) continue;
+      if (canEmpty(i)) {
+        const c2 = v + emptyCost(i, i + 1);
+        if (c2 < cost[j * W + i + 1]) {
+          cost[j * W + i + 1] = c2;
+          pre[j * W + i + 1] = 0;
+        }
+      }
+      if (j < m) {
+        const e = i + blocks[j];
+        if (e < n && spanFill(i, e) && canEmpty(e)) {
+          const c2 = v + fillCost(i, e) + emptyCost(e, e + 1);
+          if (c2 < cost[(j + 1) * W + e + 1]) {
+            cost[(j + 1) * W + e + 1] = c2;
+            pre[(j + 1) * W + e + 1] = i + 2;
+          }
+        } else if (e === n && spanFill(i, e) && j === m - 1) {
+          const c2 = v + fillCost(i, e);
+          if (c2 < endCost) {
+            endCost = c2;
+            endI = i;
+          }
+        }
+      }
+    }
+  }
+  let j = m;
+  let i = n;
+  let viaEnd = false;
+  if (cost[m * W + n] <= endCost) {
+    if (cost[m * W + n] === Infinity) return 0; // cannot happen past a fixpoint
+  } else {
+    viaEnd = true;
+    j = m - 1;
+    i = endI;
+  }
+  let moved = 0;
+  const set = (k: number, v: number) => {
+    const at = idx[k];
+    const d = Math.abs(vals[at] - v);
+    vals[at] = v;
+    if (d > moved) moved = d;
+  };
+  if (viaEnd) {
+    for (let k = i; k < n; k++) set(k, 1);
+  }
+  while (!(j === 0 && i === 0)) {
+    const pv = pre[j * W + i];
+    if (pv === 0) {
+      set(i - 1, 0);
+      i--;
+    } else {
+      const s = pv - 2;
+      const e = i - 1;
+      set(e, 0);
+      for (let k = s; k < e; k++) set(k, 1);
+      j--;
+      i = s;
+    }
+  }
+  return moved;
+}
+
+// The relaxation: divide-and-concur over the rows and the columns.  Each line
+// is replaced by its nearest arrangement, the row copy and the column copy are
+// then averaged back together, and the sweep repeats; at a fixed point every
+// line agrees with one grid, which is a solution.  A sweep costs a weighted DP
+// a line -- less than one propagate -- so the attempts are cheap, the values
+// are perturbed deterministically between them, and a grid is only kept when
+// it truly satisfies every clue.  1 solved, 0 given up.
+function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
+  const r = new Float64Array(p.cells);
+  const c = new Float64Array(p.cells);
+  const grid = new Uint8Array(p.cells);
+  for (let i = 0; i < p.cells; i++) {
+    const v = b[i];
+    const t = v === FILLED ? 1 : v === EMPTY ? 0 : 0.5;
+    r[i] = t;
+    c[i] = t;
+  }
+  let seed = 0x9e3779b9;
+  for (let attempt = 0; attempt < RELAX_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      for (let i = 0; i < p.cells; i++) {
+        if (b[i] !== UND) continue;
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const a = ((seed >>> 8) & 1023) / 1023 - 0.5;
+        const d = ((seed >>> 19) & 1023) / 1023 - 0.5;
+        r[i] = Math.min(1, Math.max(0, 0.5 + a * 0.7));
+        c[i] = Math.min(1, Math.max(0, 0.5 + d * 0.7));
+      }
+    }
+    let still = 0;
+    for (let sweep = 0; sweep < RELAX_SWEEPS; sweep++) {
+      if (!budget.left()) return 0;
+      let moved = 0;
+      for (let y = 0; y < p.h; y++) {
+        const d = projectInto(r, p.rowIdx[y], p.rows[y], p.w, budget);
+        if (d > moved) moved = d;
+      }
+      for (let x = 0; x < p.w; x++) {
+        const d = projectInto(c, p.colIdx[x], p.cols[x], p.h, budget);
+        if (d > moved) moved = d;
+      }
+      for (let i = 0; i < p.cells; i++) {
+        if (b[i] !== UND) continue;
+        const m = (r[i] + c[i]) / 2;
+        r[i] = m;
+        c[i] = m;
+      }
+      for (let i = 0; i < p.cells; i++) grid[i] = b[i] !== UND ? b[i] : r[i] > 0.5 ? FILLED : EMPTY;
+      if (valid(p, grid)) {
+        b.set(grid);
+        return 1;
+      }
+      if (moved < 1e-9) {
+        if (++still >= 3) break;
+      } else still = 0;
+    }
+  }
+  return 0;
+}
+
 // A value that makes the rest of the board impossible is a fact.  Cheap mode
 // sees only the refutations the cell's own two lines produce, for the price of
 // two line solves; deep mode propagates the whole board and sees them all.
@@ -741,6 +914,10 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       // probing; what is left goes to the search.  Without the cap the tiers
       // trickle a cell a pass and the search never gets a turn.
       if (budget.used - budget.start >= probeCap) break;
+      // The relaxation first: a divide-and-concur sweep costs less than one
+      // propagate, and when it lands on a fixed point the board is done
+      // without any search.  It re-runs as the board tightens.
+      if (relax(p, b, budget) === 1) return 1;
       // A board whose tightest line is still worth over ROOT_PROBE_GATE
       // arrangements is individually loose: its lines refute almost nothing,
       // and a probing pass there is pure spend.  The search tightens the

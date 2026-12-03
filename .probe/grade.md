@@ -6,7 +6,7 @@ Node v22.23.5
 ```
 ```
 
-solver exit 0 after 8 s
+solver exit 0 after 14 s
 
 ## what the clues say
 ```
@@ -31,9 +31,9 @@ check exit 0
 
 ## sizes
 ```
-12368 main.ts
+12858 main.ts
  3041 tools/check.mjs
  1069 LICENSE
   674 README.md
-17152 total
+17642 total
 ```

@@ -21,17 +21,23 @@ const EMPTY = 1;
 const FILLED = 2;
 
 // Work units for the whole set; a unit is one state of one line's DP.
-const TOTAL = 2000000000;
+const TOTAL = 9000000000;
 
-// Probing: the tightest lines' open cells are tried both ways, a value whose
-// whole board becomes impossible is refuted.  The root probes to a fixpoint;
-// a search node probes only when even its tightest line branches widely.
-const GATE_ROOT = 64;
-const GATE_NODE = 1000;
-const TRIALS_ROOT = 96;
+// Probing runs in tiers.  The cheap tier tries every open cell against its own
+// two lines only, which refutes a value for the price of two line solves; the
+// deep tier tries a value and propagates over the whole board, which is the
+// only way to see a board-wide refutation, and is priced accordingly -- so it
+// runs over the tightest lines first, and over every open cell only on the
+// smaller boards, where that is what finishes them.  The root probes through
+// every tier; a search node probes the tightest lines only, and branches when
+// probing stalls.
+const PROBE_LINES_ROOT = 8;
+const PROBE_CELLS_ROOT = 256;
+const PROBE_LINES_NODE = 3;
+const PROBE_CELLS_NODE = 96;
 const TRIALS_NODE = 24;
-const PROBE_LINES = 3;
-const PROBE_CELLS = 96;
+const NODE_DEEP_GATE = 32; // a node probes deep only past this branch width
+const DEEP_ALL_MAX = 2500; // the every-cell deep tier's board-size cap
 
 type Puzzle = {
   w: number;
@@ -320,13 +326,13 @@ function solved(p: Puzzle, b: Uint8Array): boolean {
   return true;
 }
 
-type Scan = { line: number; count: number; probe: number[] };
+type Scan = { line: number; count: number; cells: number[] };
 
-// The tightest line that still has open cells, its arrangement count, and the
-// open cells of the few tightest lines for probing.  A scan of the board is
+// The open cells of the few tightest lines, tightest first, with the tightest
+// line's arrangement count for the branch decision.  A scan of the board is
 // charged to the ledger, or the search would run millions of nodes that never
 // show up in the count.
-function scanLines(p: Puzzle, b: Uint8Array, budget: Budget): Scan | null {
+function scanLines(p: Puzzle, b: Uint8Array, budget: Budget, wantLines: number, cap: number): Scan | null {
   if (!budget.spend(p.cells + 64)) return null;
   const total = p.h + p.w;
   const lines: number[] = [];
@@ -343,50 +349,88 @@ function scanLines(p: Puzzle, b: Uint8Array, budget: Budget): Scan | null {
   }
   if (lines.length === 0) return null;
   lines.sort((a, c) => p.cnt[a] - p.cnt[c]);
-  const probe: number[] = [];
-  for (let t = 0; t < lines.length && t < PROBE_LINES && probe.length < PROBE_CELLS; t++) {
+  const cells: number[] = [];
+  for (let t = 0; t < lines.length && t < wantLines && cells.length < cap; t++) {
     const k = lines[t];
     if (k < p.h) {
       const row = k * p.w;
-      for (let x = 0; x < p.w && probe.length < PROBE_CELLS; x++) if (b[row + x] === UND) probe.push(row + x);
+      for (let x = 0; x < p.w && cells.length < cap; x++) if (b[row + x] === UND) cells.push(row + x);
     } else {
       const x = k - p.h;
-      for (let i = 0; i < p.h && probe.length < PROBE_CELLS; i++) if (b[i * p.w + x] === UND) probe.push(i * p.w + x);
+      for (let i = 0; i < p.h && cells.length < cap; i++) if (b[i * p.w + x] === UND) cells.push(i * p.w + x);
     }
   }
-  return { line: lines[0], count: p.cnt[lines[0]], probe };
+  return { line: lines[0], count: p.cnt[lines[0]], cells };
 }
 
-// A value that makes the rest of the board impossible is a fact, and the only
-// way to see it is to take the value and propagate everywhere.  A trial costs
-// one propagation from the two lines the cell crosses; the cells probed are
-// the open cells of the tightest lines, where a refutation is most likely and
-// a deduction lands where it matters.
+// Every open cell, in reading order.
+function openCells(p: Puzzle, b: Uint8Array, budget: Budget): number[] | null {
+  if (!budget.spend(p.cells + 32)) return null;
+  const out: number[] = [];
+  for (let i = 0; i < p.cells; i++) if (b[i] === UND) out.push(i);
+  return out;
+}
+
+// A value that makes the rest of the board impossible is a fact.  Cheap mode
+// sees only the refutations the cell's own two lines produce, for the price of
+// two line solves; deep mode propagates the whole board and sees them all.
+// A trial costs one propagation from the two lines the cell crosses, and the
+// second value is skipped when the first is already refuted.
 // -1 contradiction, 0 nothing deduced, 1 a cell decided.
-function probePass(p: Puzzle, b: Uint8Array, budget: Budget, cells: number[], limit: number): number {
+function probePass(p: Puzzle, b: Uint8Array, budget: Budget, cells: number[], deep: boolean): number {
   let progress = 0;
-  let tried = 0;
+  const ch: number[] = [];
   for (const at of cells) {
     if (b[at] !== UND) continue;
-    if (tried >= limit || !budget.left()) return progress;
-    tried++;
+    if (!budget.left()) return progress;
     const y = (at / p.w) | 0;
     const x = at - y * p.w;
     const seeds = [y, p.h + x];
-    const f = b.slice();
-    f[at] = FILLED;
-    const fillOk = propagate(p, f, budget, seeds) >= 0;
-    if (!budget.left()) return progress;
-    const e = b.slice();
-    e[at] = EMPTY;
-    const emptyOk = propagate(p, e, budget, seeds) >= 0;
-    if (!budget.left()) return progress;
-    if (!fillOk && !emptyOk) return -1;
-    if (!fillOk) {
+    let fillRef: boolean;
+    let emptyRef: boolean;
+    if (deep) {
+      const f = b.slice();
+      f[at] = FILLED;
+      fillRef = propagate(p, f, budget, seeds) < 0;
+      if (!budget.left()) return progress;
+      emptyRef = false;
+      if (!fillRef) {
+        const e = b.slice();
+        e[at] = EMPTY;
+        emptyRef = propagate(p, e, budget, seeds) < 0;
+        if (!budget.left()) return progress;
+      }
+    } else {
+      const f = b.slice();
+      f[at] = FILLED;
+      ch.length = 0;
+      let r = line(f, p.rowIdx[y], p.rows[y], p.w, budget, ch);
+      if (r >= 0) {
+        ch.length = 0;
+        r = line(f, p.colIdx[x], p.cols[x], p.h, budget, ch);
+      }
+      fillRef = r < 0;
+      if (!budget.left()) return progress;
+      emptyRef = false;
+      if (!fillRef) {
+        const e = b.slice();
+        e[at] = EMPTY;
+        ch.length = 0;
+        let r2 = line(e, p.rowIdx[y], p.rows[y], p.w, budget, ch);
+        if (r2 >= 0) {
+          ch.length = 0;
+          r2 = line(e, p.colIdx[x], p.cols[x], p.h, budget, ch);
+        }
+        emptyRef = r2 < 0;
+        if (!budget.left()) return progress;
+      }
+    }
+    if (fillRef && emptyRef) return -1;
+    if (fillRef) {
       b[at] = EMPTY;
       DIRTY.push(y, p.h + x);
       progress = 1;
-    } else if (!emptyOk) {
+    } else if (emptyRef) {
       b[at] = FILLED;
       DIRTY.push(y, p.h + x);
       progress = 1;
@@ -566,12 +610,56 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
     if (r < 0) return -1;
     if (solved(p, b)) return 1;
     if (!budget.left() || depth > 600) return 0;
-    sc = scanLines(p, b, budget);
-    if (sc === null) return 0;
-    const root = depth === 0;
-    if (sc.count > (root ? GATE_ROOT : GATE_NODE)) {
+    let d: number;
+    if (depth === 0) {
+      // tier 1: every open cell against its own two lines
+      const all = openCells(p, b, budget);
+      if (all === null) return 0;
       DIRTY.length = 0;
-      const d = probePass(p, b, budget, sc.probe, root ? TRIALS_ROOT : TRIALS_NODE);
+      d = probePass(p, b, budget, all, false);
+      if (d < 0) return -1;
+      if (d === 1) {
+        start = DIRTY.slice();
+        continue;
+      }
+      // tier 2: the tightest lines against the whole board
+      sc = scanLines(p, b, budget, PROBE_LINES_ROOT, PROBE_CELLS_ROOT);
+      if (sc === null) return 0;
+      DIRTY.length = 0;
+      d = probePass(p, b, budget, sc.cells, true);
+      if (d < 0) return -1;
+      if (d === 1) {
+        start = DIRTY.slice();
+        continue;
+      }
+      // tier 3: every open cell against the whole board -- what finishes the
+      // smaller boards, and unaffordable beyond them
+      if (p.cells <= DEEP_ALL_MAX) {
+        const all2 = openCells(p, b, budget);
+        if (all2 === null) return 0;
+        DIRTY.length = 0;
+        d = probePass(p, b, budget, all2, true);
+        if (d < 0) return -1;
+        if (d === 1) {
+          start = DIRTY.slice();
+          continue;
+        }
+      }
+      break;
+    }
+    // a node: the tightest lines, cheap then deep, before branching
+    sc = scanLines(p, b, budget, PROBE_LINES_NODE, PROBE_CELLS_NODE);
+    if (sc === null) return 0;
+    DIRTY.length = 0;
+    d = probePass(p, b, budget, sc.cells, false);
+    if (d < 0) return -1;
+    if (d === 1) {
+      start = DIRTY.slice();
+      continue;
+    }
+    if (sc.count > NODE_DEEP_GATE) {
+      DIRTY.length = 0;
+      d = probePass(p, b, budget, sc.cells, true);
       if (d < 0) return -1;
       if (d === 1) {
         start = DIRTY.slice();

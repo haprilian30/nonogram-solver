@@ -395,17 +395,26 @@ function localProbe(p: Puzzle, b: Uint8Array, budget: Budget): number {
 // 1 solved, 0 given up, -1 contradiction
 function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: number[] | null): number {
   let start = seeds;
-  for (;;) {
+  if (depth === 0) {
+    // once, before any branch: probe the whole board to a fixpoint.  A pass
+    // costs a line solve for every open cell, so it is not paid at a node.
+    for (;;) {
+      const r = propagate(p, b, budget, start);
+      start = null;
+      if (r < 0) return -1;
+      if (solved(p, b)) return 1;
+      if (!budget.left()) return 0;
+      DIRTY.length = 0;
+      const d = localProbe(p, b, budget);
+      if (d < 0) return -1;
+      if (d === 0) break;
+      start = DIRTY.slice();
+    }
+  } else {
     const r = propagate(p, b, budget, start);
-    start = null;
     if (r < 0) return -1;
     if (solved(p, b)) return 1;
-    if (!budget.left() || depth > 64) return 0;
-    DIRTY.length = 0;
-    const d = localProbe(p, b, budget);
-    if (d < 0) return -1;
-    if (d === 0) break;
-    start = DIRTY.slice();
+    if (!budget.left() || depth > 400) return 0;
   }
   const at = pick(p, b);
   if (at < 0) return solved(p, b) ? 1 : 0;

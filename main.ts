@@ -1,11 +1,15 @@
-// Nonogram solver: exact line DP, probing, and a search on a work budget.
+// Nonogram solver: exact line counting, probing, and line-arrangement search.
 //
 // Line solving alone cannot finish the puzzles this is given, so every line is
-// solved exactly, propagation runs as a queue so only the lines a change
-// touches are solved again, the tightest undecided cells are probed (a value
-// whose line becomes impossible is refuted), and only then does the search
-// branch.  Every budget here counts DP states, never a clock, so two runs on
-// the same set do the same work and write the same bytes.
+// solved by a counting DP: the exact number of arrangements still consistent
+// with the decided cells, and with it every cell all arrangements agree on.
+// The cells of the tightest lines are probed (a value that makes the whole
+// board impossible is refuted), and the search branches on the line with the
+// fewest arrangements, trying each arrangement whole -- fixing a line at a
+// stroke propagates far more than fixing one cell, and it is complete: every
+// solution gives that line one of its arrangements.  Every budget here counts
+// DP states, never a clock, so two runs on the same set do the same work and
+// write the same bytes.
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 
@@ -19,6 +23,16 @@ const FILLED = 2;
 // Work units for the whole set; a unit is one state of one line's DP.
 const TOTAL = 2000000000;
 
+// Probing: the tightest lines' open cells are tried both ways, a value whose
+// whole board becomes impossible is refuted.  The root probes to a fixpoint;
+// a search node probes only when even its tightest line branches widely.
+const GATE_ROOT = 64;
+const GATE_NODE = 1000;
+const TRIALS_ROOT = 96;
+const TRIALS_NODE = 24;
+const PROBE_LINES = 3;
+const PROBE_CELLS = 96;
+
 type Puzzle = {
   w: number;
   h: number;
@@ -26,6 +40,7 @@ type Puzzle = {
   cols: number[][];
   rowIdx: Int32Array[];
   colIdx: Int32Array[];
+  cnt: Float64Array; // each line's arrangement count as its solve left it
   cells: number;
 };
 
@@ -50,30 +65,24 @@ class Budget {
 
 // Reused buffers: a line solve allocates nothing once they are big enough.
 class Scratch {
-  F: Uint8Array = new Uint8Array(1024);
-  B: Uint8Array = new Uint8Array(1024);
-  nf: Int32Array = new Int32Array(128);
-  ne: Int32Array = new Int32Array(128);
-  cv: Int32Array = new Int32Array(128);
-  me: Uint8Array = new Uint8Array(128);
-  take(size: number, n: number): void {
-    if (this.F.length < size) {
-      this.F = new Uint8Array(size);
-      this.B = new Uint8Array(size);
-    } else {
-      this.F.fill(0, 0, size);
-      this.B.fill(0, 0, size);
-    }
+  nf: Int32Array = new Int32Array(128); // prefix count of EMPTY cells
+  ne: Int32Array = new Int32Array(128); // prefix count of FILLED cells
+  GA: Float64Array = new Float64Array(0);
+  GB: Float64Array = new Float64Array(0);
+  GC: Float64Array = new Float64Array(0);
+  take(n: number, size: number): void {
     if (this.nf.length < n + 1) {
       this.nf = new Int32Array(n + 1);
       this.ne = new Int32Array(n + 1);
     }
-    if (this.cv.length < n + 1) {
-      this.cv = new Int32Array(n + 1);
-      this.me = new Uint8Array(n + 1);
+    if (this.GA.length < size) {
+      this.GA = new Float64Array(size);
+      this.GB = new Float64Array(size);
+      this.GC = new Float64Array(size);
     } else {
-      this.cv.fill(0, 0, n + 1);
-      this.me.fill(0, 0, n);
+      this.GA.fill(0, 0, size);
+      this.GB.fill(0, 0, size);
+      this.GC.fill(0, 0, size);
     }
   }
 }
@@ -115,11 +124,39 @@ function parse(text: string): Puzzle {
     for (let i = 0; i < h; i++) a[i] = i * w + k;
     colIdx.push(a);
   }
-  return { w, h, rows, cols, rowIdx, colIdx, cells: w * h };
+  return { w, h, rows, cols, rowIdx, colIdx, cnt: new Float64Array(h + w), cells: w * h };
 }
 
-// One line solved exactly: -1 when no arrangement fits the cells already
-// decided, 0 when nothing new is decided, 1 when a cell was (and where).
+// Counts saturate here: only zero, positive and the order of small counts
+// matter, and an exact count past CAP is out of reach of Float64 anyway.
+const CAP = 1e15;
+let LC = 0; // the last line solve's arrangement count
+let LCOK = false; // LC is the count of the line just solved
+let SAT = false; // a count hit CAP: empty-forcing deductions are off
+
+function add(arr: Float64Array, o: number, v: number): void {
+  const s = arr[o] + v;
+  if (s >= CAP) {
+    SAT = true;
+    arr[o] = CAP;
+  } else arr[o] = s;
+}
+
+// One line counted exactly: LC is left the number of arrangements consistent
+// with the cells already decided, every cell all arrangements agree on is
+// decided, and the answer is -1 when no arrangement fits, 0 when nothing new
+// was decided, 1 when a cell was (and where).
+//
+//   A[j][i]  blocks 0..j-1 laid in cells 0..i-1, cell i-1 empty (or i === 0)
+//   Bf[j][i] blocks 0..j-1 laid, block j-1 ends exactly at cell i-1
+//   CA[j][i] cells i..n-1 laid with blocks j..m-1, from an empty frontier
+//
+// A block may only start after an empty cell, so a block placement reads A and
+// feeds Bf; the separator after it is the next state's empty frontier.  A cell
+// is empty in s(i) of the arrangements, with
+//   s(i) = sum over j of (A[j][i] + Bf[j][i]) * CA[j][i+1]
+// -- the prefix ends empty or at a block end, the suffix runs on from an empty
+// cell i -- so s === 0 forces the cell filled and s === total forces it empty.
 function line(
   b: Uint8Array,
   idx: Int32Array,
@@ -130,113 +167,94 @@ function line(
 ): number {
   const m = blocks.length;
   const M = m + 1;
-  const size = (n + 1) * M;
-  if (!budget.spend(size)) return 1; // out of budget: decide nothing
+  const W = n + 2;
+  const size = M * W;
+  LCOK = false;
+  if (!budget.spend(size * 7 + n + 8)) return 1; // out of budget: decide nothing
   const sc = SCRATCH;
-  sc.take(size, n);
-  const F = sc.F;
-  const B = sc.B;
+  sc.take(n, size);
+  SAT = false;
+  const A = sc.GA;
+  const Bf = sc.GB;
+  const CA = sc.GC;
   const nf = sc.nf;
   const ne = sc.ne;
-  const cv = sc.cv;
-  const me = sc.me;
-
   for (let k = 0; k < n; k++) {
     const v = b[idx[k]];
     nf[k + 1] = nf[k] + (v === EMPTY ? 1 : 0);
     ne[k + 1] = ne[k] + (v === FILLED ? 1 : 0);
   }
-  const allFill = (a: number, z: number) => nf[z] - nf[a] === 0;
-  const allEmpty = (i: number) => ne[i + 1] - ne[i] === 0;
+  const canEmpty = (i: number) => ne[i + 1] === ne[i]; // cell i is not FILLED
+  const spanFill = (a: number, z: number) => nf[z] === nf[a]; // no EMPTY in [a, z)
 
-  // F[i*M+j]: blocks 0..j-1 fit in cells 0..i-1 with cell i-1 empty
-  F[0] = 1;
+  A[0] = 1;
   for (let i = 0; i < n; i++) {
-    const base = i * M;
-    const empty = allEmpty(i);
+    const ce = canEmpty(i);
     for (let j = 0; j <= m; j++) {
-      if (!F[base + j]) continue;
-      if (empty) F[base + M + j] = 1;
+      const v = A[j * W + i];
+      if (v === 0) continue;
+      if (ce) add(A, j * W + i + 1, v);
       if (j < m) {
         const e = i + blocks[j];
-        if (e <= n && allFill(i, e)) {
-          if (e === n) F[n * M + j + 1] = 1;
-          else if (allEmpty(e)) F[(e + 1) * M + j + 1] = 1;
-        }
+        if (e < n && e <= n && spanFill(i, e) && canEmpty(e)) add(A, (j + 1) * W + e + 1, v);
       }
     }
   }
-  if (!F[n * M + m]) return -1;
 
-  // B[i*M+j]: from that state the rest of the line can be finished
-  B[n * M + m] = 1;
-  for (let i = n; i >= 0; i--) {
-    const base = i * M;
-    const empty = i < n && allEmpty(i);
-    for (let j = m; j >= 0; j--) {
-      if (i === n && j === m) continue;
+  for (let j = 1; j <= m; j++) {
+    const len = blocks[j - 1];
+    for (let i = len; i <= n; i++) {
+      if (spanFill(i - len, i)) Bf[j * W + i] = A[(j - 1) * W + i - len];
+    }
+  }
+
+  CA[m * W + n] = 1;
+  for (let i = n - 1; i >= 0; i--) CA[m * W + i] = canEmpty(i) ? CA[m * W + i + 1] : 0;
+  for (let j = m - 1; j >= 0; j--) {
+    const len = blocks[j];
+    for (let i = n; i >= 0; i--) {
       let v = 0;
-      if (empty && B[base + M + j]) v = 1;
-      if (!v && i < n && j < m) {
-        const e = i + blocks[j];
-        if (e <= n && allFill(i, e)) {
-          if (e === n) {
-            if (j + 1 === m && B[n * M + m]) v = 1;
-          } else if (allEmpty(e) && B[(e + 1) * M + j + 1]) v = 1;
-        }
+      if (i < n && canEmpty(i)) v = CA[j * W + i + 1];
+      const e = i + len;
+      if (e <= n && spanFill(i, e)) {
+        if (e === n) {
+          if (j === m - 1) v += 1;
+        } else if (canEmpty(e)) v += CA[(j + 1) * W + e + 1];
       }
-      B[base + j] = v;
+      if (v >= CAP) {
+        SAT = true;
+        v = CAP;
+      }
+      CA[j * W + i] = v;
     }
   }
 
-  // walk the arrangements that reach the end: a cell none of them leave out
-  // must be filled, a cell none of them fill must be empty
-  for (let i = 0; i < n; i++) {
-    const base = i * M;
-    const empty = allEmpty(i);
-    for (let j = 0; j <= m; j++) {
-      if (!F[base + j] || !B[base + j]) continue;
-      if (empty && B[base + M + j]) me[i] = 1;
-      if (j < m) {
-        const e = i + blocks[j];
-        if (e <= n && allFill(i, e)) {
-          if (e === n) {
-            if (j + 1 === m && B[n * M + m]) {
-              cv[i]++;
-              cv[n]--;
-            }
-          } else if (allEmpty(e) && B[(e + 1) * M + j + 1]) {
-            cv[i]++;
-            cv[e]--;
-            me[e] = 1;
-          }
-        }
-      }
-    }
-  }
-
-  let cov = 0;
+  const total = CA[0];
+  if (!(total > 0)) return -1;
+  LC = total;
+  LCOK = true;
   let changedAny = 0;
-  for (let k = 0; k < n; k++) {
-    cov += cv[k];
-    const at = idx[k];
-    const v = b[at];
-    if (cov > 0 && !me[k]) {
-      if (v === EMPTY) return -1;
-      if (v === UND) {
-        b[at] = FILLED;
-        changed.push(at);
-        changedAny = 1;
+  for (let i = 0; i < n; i++) {
+    const at = idx[i];
+    if (b[at] !== UND) continue;
+    let s = 0;
+    for (let j = 0; j <= m; j++) {
+      const a = A[j * W + i] + Bf[j * W + i];
+      if (a === 0) continue;
+      s += a * CA[j * W + i + 1];
+      if (s >= CAP) {
+        SAT = true;
+        s = CAP;
       }
-    } else if (cov === 0 && me[k]) {
-      if (v === FILLED) return -1;
-      if (v === UND) {
-        b[at] = EMPTY;
-        changed.push(at);
-        changedAny = 1;
-      }
-    } else if (cov === 0 && !me[k]) {
-      return -1;
+    }
+    if (s === 0) {
+      b[at] = FILLED;
+      changed.push(at);
+      changedAny = 1;
+    } else if (!SAT && s === total) {
+      b[at] = EMPTY;
+      changed.push(at);
+      changedAny = 1;
     }
   }
   return changedAny;
@@ -249,7 +267,10 @@ const DIRTY: number[] = [];
 
 // -1 contradiction, 0 fixpoint reached, 1 open (no budget left).
 // With `seeds` the queue starts at those lines instead of all of them, which is
-// what a branch needs: only the lines a changed cell crosses can have moved.
+// what a branch or a refuted probe needs: only the lines a changed cell
+// crosses can have moved.  Every line solved here leaves its arrangement count
+// in p.cnt, and at a fixpoint those are current: a line whose cells moved is
+// queued again before the fixpoint is reached.
 function propagate(p: Puzzle, b: Uint8Array, budget: Budget, seeds: number[] | null): number {
   const total = p.h + p.w;
   if (INQ.length < total) INQ = new Uint8Array(total);
@@ -277,6 +298,7 @@ function propagate(p: Puzzle, b: Uint8Array, budget: Budget, seeds: number[] | n
     let r: number;
     if (k < p.h) r = line(b, p.rowIdx[k], p.rows[k], p.w, budget, CHANGED);
     else r = line(b, p.colIdx[k - p.h], p.cols[k - p.h], p.h, budget, CHANGED);
+    if (LCOK) p.cnt[k] = LC;
     if (r < 0) return -1;
     if (r === 0) continue;
     const row = k < p.h;
@@ -298,69 +320,53 @@ function solved(p: Puzzle, b: Uint8Array): boolean {
   return true;
 }
 
-// The middle undecided cell of the tightest line: fewest open cells branches
-// least, and the middle is the cell both directions constrain most.  A scan of
-// the board is charged to the ledger, or the search would run millions of
-// nodes that never show up in the count.
-function pick(p: Puzzle, b: Uint8Array, budget: Budget): number {
-  if (!budget.spend(p.cells)) return -1;
-  let kind = 0;
-  let at = -1;
-  let best = 1 << 30;
-  for (let i = 0; i < p.h; i++) {
+type Scan = { line: number; count: number; probe: number[] };
+
+// The tightest line that still has open cells, its arrangement count, and the
+// open cells of the few tightest lines for probing.  A scan of the board is
+// charged to the ledger, or the search would run millions of nodes that never
+// show up in the count.
+function scanLines(p: Puzzle, b: Uint8Array, budget: Budget): Scan | null {
+  if (!budget.spend(p.cells + 64)) return null;
+  const total = p.h + p.w;
+  const lines: number[] = [];
+  for (let k = 0; k < total; k++) {
     let open = 0;
-    const row = i * p.w;
-    for (let k = 0; k < p.w; k++) if (b[row + k] === UND) open++;
-    if (open > 0 && open < best) {
-      best = open;
-      kind = 1;
-      at = i;
+    if (k < p.h) {
+      const row = k * p.w;
+      for (let x = 0; x < p.w; x++) if (b[row + x] === UND) open++;
+    } else {
+      const x = k - p.h;
+      for (let i = 0; i < p.h; i++) if (b[i * p.w + x] === UND) open++;
+    }
+    if (open > 0) lines.push(k);
+  }
+  if (lines.length === 0) return null;
+  lines.sort((a, c) => p.cnt[a] - p.cnt[c]);
+  const probe: number[] = [];
+  for (let t = 0; t < lines.length && t < PROBE_LINES && probe.length < PROBE_CELLS; t++) {
+    const k = lines[t];
+    if (k < p.h) {
+      const row = k * p.w;
+      for (let x = 0; x < p.w && probe.length < PROBE_CELLS; x++) if (b[row + x] === UND) probe.push(row + x);
+    } else {
+      const x = k - p.h;
+      for (let i = 0; i < p.h && probe.length < PROBE_CELLS; i++) if (b[i * p.w + x] === UND) probe.push(i * p.w + x);
     }
   }
-  for (let k = 0; k < p.w; k++) {
-    let open = 0;
-    for (let i = 0; i < p.h; i++) if (b[i * p.w + k] === UND) open++;
-    if (open > 0 && open < best) {
-      best = open;
-      kind = 2;
-      at = k;
-    }
-  }
-  let mid = -1;
-  let dist = 1 << 30;
-  if (kind === 1) {
-    const row = at * p.w;
-    for (let k = 0; k < p.w; k++) {
-      if (b[row + k] !== UND) continue;
-      const d = Math.abs(2 * k - p.w + 1);
-      if (d < dist) {
-        dist = d;
-        mid = row + k;
-      }
-    }
-  } else if (kind === 2) {
-    for (let i = 0; i < p.h; i++) {
-      const c = i * p.w + at;
-      if (b[c] !== UND) continue;
-      const d = Math.abs(2 * i - p.h + 1);
-      if (d < dist) {
-        dist = d;
-        mid = c;
-      }
-    }
-  }
-  return mid;
+  return { line: lines[0], count: p.cnt[lines[0]], probe };
 }
 
 // A value that makes the rest of the board impossible is a fact, and the only
 // way to see it is to take the value and propagate everywhere.  A trial costs
-// one propagation from the two lines the cell crosses, so a pass over the open
-// cells is affordable; the ledger still caps it.
+// one propagation from the two lines the cell crosses; the cells probed are
+// the open cells of the tightest lines, where a refutation is most likely and
+// a deduction lands where it matters.
 // -1 contradiction, 0 nothing deduced, 1 a cell decided.
-function deepProbe(p: Puzzle, b: Uint8Array, budget: Budget, limit: number): number {
+function probePass(p: Puzzle, b: Uint8Array, budget: Budget, cells: number[], limit: number): number {
   let progress = 0;
   let tried = 0;
-  for (let at = 0; at < p.cells; at++) {
+  for (const at of cells) {
     if (b[at] !== UND) continue;
     if (tried >= limit || !budget.left()) return progress;
     tried++;
@@ -378,55 +384,230 @@ function deepProbe(p: Puzzle, b: Uint8Array, budget: Budget, limit: number): num
     if (!fillOk && !emptyOk) return -1;
     if (!fillOk) {
       b[at] = EMPTY;
-      progress = 1;
       DIRTY.push(y, p.h + x);
+      progress = 1;
     } else if (!emptyOk) {
       b[at] = FILLED;
-      progress = 1;
       DIRTY.push(y, p.h + x);
+      progress = 1;
     }
   }
   return progress;
 }
 
+// The arrangements of one line, one at a time, from the grid as the branch
+// found it.  Only the completions table steers the walk: a transition is taken
+// when at least one arrangement follows it, so every arrangement is produced
+// exactly once and the walk costs the arrangements it emits.  Its tables are
+// its own: the solver's scratch is in use all around the recursion.
+class Arranger {
+  ok: boolean = false;
+  private done = false;
+  private started = false;
+  private n: number = 0;
+  private m: number = 0;
+  private w2: number = 0;
+  private idx: Int32Array = new Int32Array(0);
+  private blocks: number[] = [];
+  private snap: Uint8Array = new Uint8Array(0);
+  private mark: Uint8Array = new Uint8Array(0);
+  private ca: Float64Array = new Float64Array(0);
+  private nf: Int32Array = new Int32Array(0);
+  private ne: Int32Array = new Int32Array(0);
+  private sJ: Int32Array = new Int32Array(0);
+  private sI: Int32Array = new Int32Array(0);
+  private sO: Uint8Array = new Uint8Array(0); // next option to try at the frame
+  private sA: Uint8Array = new Uint8Array(0); // the option applied, for undo
+  private sE: Int32Array = new Int32Array(0); // the block's end, for undo
+  private sp = 0;
+
+  constructor(b: Uint8Array, idx: Int32Array, blocks: number[], n: number, budget: Budget) {
+    this.idx = idx;
+    this.blocks = blocks;
+    this.n = n;
+    this.m = blocks.length;
+    const M = this.m + 1;
+    const W = n + 2;
+    this.w2 = W;
+    const size = M * W;
+    if (!budget.spend(size + n + 4)) return;
+    this.snap = new Uint8Array(n);
+    this.mark = new Uint8Array(n);
+    this.nf = new Int32Array(n + 1);
+    this.ne = new Int32Array(n + 1);
+    for (let i = 0; i < n; i++) {
+      const v = b[idx[i]];
+      this.snap[i] = v;
+      this.nf[i + 1] = this.nf[i] + (v === EMPTY ? 1 : 0);
+      this.ne[i + 1] = this.ne[i] + (v === FILLED ? 1 : 0);
+    }
+    const ca = new Float64Array(size);
+    this.ca = ca;
+    const m = this.m;
+    ca[m * W + n] = 1;
+    for (let i = n - 1; i >= 0; i--) ca[m * W + i] = this.ne[i + 1] === this.ne[i] ? ca[m * W + i + 1] : 0;
+    for (let j = m - 1; j >= 0; j--) {
+      const len = blocks[j];
+      for (let i = n; i >= 0; i--) {
+        let v = 0;
+        if (i < n && this.ne[i + 1] === this.ne[i]) v = ca[j * W + i + 1];
+        const e = i + len;
+        if (e <= n && this.nf[e] === this.nf[i]) {
+          if (e === n) {
+            if (j === m - 1) v += 1;
+          } else if (this.ne[e + 1] === this.ne[e]) v += ca[(j + 1) * W + e + 1];
+        }
+        ca[j * W + i] = v >= CAP ? CAP : v;
+      }
+    }
+    this.sJ = new Int32Array(n + 2);
+    this.sI = new Int32Array(n + 2);
+    this.sO = new Uint8Array(n + 2);
+    this.sA = new Uint8Array(n + 2);
+    this.sE = new Int32Array(n + 2);
+    if (!(ca[0] > 0)) this.done = true; // no arrangement fits: next() ends at once
+    this.ok = true;
+  }
+
+  // Writes the line's cell values into out and answers true, or answers false
+  // when the arrangements ran out (or the budget did).
+  next(out: Uint8Array, budget: Budget): boolean {
+    if (this.done) return false;
+    if (!this.started) {
+      this.started = true;
+      this.push(0, 0);
+    }
+    for (;;) {
+      if (this.sp === 0 || !budget.left()) {
+        this.done = true;
+        return false;
+      }
+      const d = this.sp - 1;
+      const j = this.sJ[d];
+      const i = this.sI[d];
+      if (this.sA[d] !== 0) {
+        if (this.sA[d] === 1) {
+          this.mark[i] = 0;
+        } else {
+          const e = this.sE[d];
+          for (let t = i; t < e; t++) this.mark[t] = 0;
+          this.mark[e] = 0;
+        }
+        this.sA[d] = 0;
+      }
+      const W = this.w2;
+      const ca = this.ca;
+      if (this.sO[d] === 0) {
+        this.sO[d] = 1;
+        // cell i empty
+        if (i < this.n && this.snap[i] !== FILLED && ca[j * W + i + 1] > 0) {
+          this.mark[i] = EMPTY;
+          this.sA[d] = 1;
+          if (j === this.m && i + 1 === this.n) return this.emit(out, budget);
+          this.push(j, i + 1);
+          continue;
+        }
+      }
+      if (this.sO[d] === 1) {
+        this.sO[d] = 2;
+        // block j at [i, e), the separator after it empty
+        if (j < this.m && i < this.n) {
+          const e = i + this.blocks[j];
+          if (e <= this.n && this.nf[e] === this.nf[i]) {
+            if (e === this.n) {
+              if (j === this.m - 1) {
+                for (let t = i; t < e; t++) this.mark[t] = FILLED;
+                const ok = this.emit(out, budget);
+                for (let t = i; t < e; t++) this.mark[t] = 0;
+                return ok;
+              }
+            } else if (this.ne[e + 1] === this.ne[e] && ca[(j + 1) * W + e + 1] > 0) {
+              for (let t = i; t < e; t++) this.mark[t] = FILLED;
+              this.mark[e] = EMPTY;
+              this.sA[d] = 2;
+              this.sE[d] = e;
+              if (j + 1 === this.m && e + 1 === this.n) return this.emit(out, budget);
+              this.push(j + 1, e + 1);
+              continue;
+            }
+          }
+        }
+      }
+      this.sp--; // both options tried: back up
+    }
+  }
+
+  private push(j: number, i: number): void {
+    this.sJ[this.sp] = j;
+    this.sI[this.sp] = i;
+    this.sO[this.sp] = 0;
+    this.sA[this.sp] = 0;
+    this.sE[this.sp] = 0;
+    this.sp++;
+  }
+
+  private emit(out: Uint8Array, budget: Budget): boolean {
+    if (!budget.spend(this.n)) {
+      this.done = true;
+      return false;
+    }
+    for (let i = 0; i < this.n; i++) out[i] = this.mark[i] !== 0 ? this.mark[i] : this.snap[i];
+    return true;
+  }
+}
+
 // 1 solved, 0 given up, -1 contradiction
 function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: number[] | null): number {
   let start = seeds;
-  if (depth === 0) {
-    // once, before any branch: probe the whole board to a fixpoint.  A pass
-    // costs a line solve for every open cell, so it is not paid at a node.
-    for (;;) {
-      const r = propagate(p, b, budget, start);
-      start = null;
-      if (r < 0) return -1;
-      if (solved(p, b)) return 1;
-      if (!budget.left()) return 0;
-      DIRTY.length = 0;
-      const d = deepProbe(p, b, budget, 4000);
-      if (d < 0) return -1;
-      if (d === 0) break;
-      start = DIRTY.slice();
-    }
-  } else {
+  let sc: Scan | null = null;
+  for (;;) {
     const r = propagate(p, b, budget, start);
+    start = null;
     if (r < 0) return -1;
     if (solved(p, b)) return 1;
-    if (!budget.left() || depth > 400) return 0;
+    if (!budget.left() || depth > 600) return 0;
+    sc = scanLines(p, b, budget);
+    if (sc === null) return 0;
+    const root = depth === 0;
+    if (sc.count > (root ? GATE_ROOT : GATE_NODE)) {
+      DIRTY.length = 0;
+      const d = probePass(p, b, budget, sc.probe, root ? TRIALS_ROOT : TRIALS_NODE);
+      if (d < 0) return -1;
+      if (d === 1) {
+        start = DIRTY.slice();
+        continue;
+      }
+    }
+    break;
   }
-  const at = pick(p, b, budget);
-  if (at < 0) return 0;
-  const y = (at / p.w) | 0;
-  const cross = [y, p.h + (at - y * p.w)];
-  for (const v of [FILLED, EMPTY]) {
+  // branch on the tightest line: every solution gives it one of its
+  // arrangements, so trying each in turn is complete
+  const k = (sc as Scan).line;
+  const row = k < p.h;
+  const idx = row ? p.rowIdx[k] : p.colIdx[k - p.h];
+  const blocks = row ? p.rows[k] : p.cols[k - p.h];
+  const n = row ? p.w : p.h;
+  const arr = new Arranger(b, idx, blocks, n, budget);
+  if (!arr.ok) return 0;
+  const vals = new Uint8Array(n);
+  for (;;) {
+    if (!arr.next(vals, budget)) return 0;
     if (!budget.left()) return 0;
     const copy = b.slice();
-    copy[at] = v;
+    const cross: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const at = idx[i];
+      if (copy[at] !== vals[i]) {
+        copy[at] = vals[i];
+        if (row) cross.push(p.h + (at % p.w));
+        else cross.push((at / p.w) | 0);
+      }
+    }
     if (search(p, copy, budget, depth + 1, cross) === 1) {
       b.set(copy);
       return 1;
     }
   }
-  return 0;
 }
 
 function render(p: Puzzle, b: Uint8Array): string {
@@ -518,7 +699,7 @@ function main(): void {
     mkdirSync(`${OUT}/${item.id}`, { recursive: true });
     writeFileSync(`${OUT}/${item.id}/solution.txt`, render(p, b));
     console.log(
-      `${item.id} ${p.w}x${p.h} units ${budget.used - (budget.start)} solved ${solved(p, b) ? 1 : 0} valid ${valid(p, b) ? 1 : 0}`,
+      `${item.id} ${p.w}x${p.h} units ${budget.used - budget.start} solved ${solved(p, b) ? 1 : 0} valid ${valid(p, b) ? 1 : 0}`,
     );
   }
 }

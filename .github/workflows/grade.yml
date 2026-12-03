@@ -26,44 +26,54 @@ jobs:
           sudo chown -R "$USER":"$USER" /input /output
           cp -r "${K%/}/practice/input/." /input/
           ls /input
-      - name: Solve the set, once, timed
+      - name: Solve the set, once, and check every answer
         run: |
+          set +e
           mkdir -p .probe
+          R=.probe/grade.md
           {
             echo "# practice grade"
             echo
+            echo "Node $(node --version)"
+            echo
+            echo "## solve"
             echo '```'
-            /usr/bin/time -f "wall %e s" node main.ts
-            echo "exit $?"
+          } > "$R"
+          start=$SECONDS
+          node main.ts >> "$R" 2>&1
+          code=$?
+          {
             echo '```'
+            echo
+            echo "solver exit $code after $((SECONDS - start)) s"
             echo
             echo "## what the clues say"
             echo '```'
-            node tools/check.mjs /input /output
-            echo "exit $?"
-            echo '```'
-            echo
-            echo "## against the kit's reference answers"
-            echo '```'
-            K=${KIT%/}
-            diff_count=0
-            for d in /output/*/; do
-              id=$(basename "$d")
-              ref="$K/practice/reference/$id/solution.txt"
-              [ -f "$ref" ] || ref=$(find "$K/practice/reference" -name "$id*" -type f | head -1)
-              if [ -n "$ref" ] && [ -f "$ref" ]; then
-                if cmp -s "$ref" "$d/solution.txt"; then echo "$id same as the planted grid"; else echo "$id differs from the planted grid"; fi
-              fi
-            done
-            echo '```'
-            echo
-            echo "## sizes"
-            echo '```'
-            du -b main.ts tools/check.mjs | sort -k2
-            echo '```'
-          } > .probe/grade.md 2>&1
-          sed -n '1,80p' .probe/grade.md
-      - name: Commit the grade
+          } >> "$R"
+          node tools/check.mjs /input /output >> "$R" 2>&1
+          echo '```' >> "$R"
+          echo >> "$R"
+          echo "check exit $?" >> "$R"
+          echo >> "$R"
+          echo "## against the planted grid" >> "$R"
+          echo '```' >> "$R"
+          K=${KIT%/}
+          for d in /output/*/; do
+            id=$(basename "$d")
+            ref="$K/practice/reference/$id/solution.txt"
+            if [ -f "$ref" ]; then
+              cmp -s "$ref" "$d/solution.txt" && echo "$id same as planted" || echo "$id differs from planted"
+            fi
+          done >> "$R" 2>&1
+          echo '```' >> "$R"
+          echo >> "$R"
+          echo "## sizes" >> "$R"
+          echo '```' >> "$R"
+          wc -c main.ts tools/check.mjs LICENSE README.md >> "$R" 2>&1
+          echo '```' >> "$R"
+          head -120 "$R"
+      - name: Publish the grade
+        if: always()
         run: |
           git config user.name "grade"
           git config user.email "grade@users.noreply.github.com"

@@ -1,9 +1,10 @@
 // Nonogram solver: exact line DP, probing, and a search on a work budget.
 //
 // Line solving alone cannot finish the puzzles this is given, so every line is
-// solved exactly and to a fixpoint, the tightest undecided cells are probed (a
-// value whose line becomes impossible is refuted), and only then does the
-// search branch.  Every budget here counts steps, never a clock, so two runs on
+// solved exactly, propagation runs as a queue so only the lines a change
+// touches are solved again, the tightest undecided cells are probed (a value
+// whose line becomes impossible is refuted), and only then does the search
+// branch.  Every budget here counts DP states, never a clock, so two runs on
 // the same set do the same work and write the same bytes.
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
@@ -15,8 +16,11 @@ const UND = 0;
 const EMPTY = 1;
 const FILLED = 2;
 
-// Work units for the whole set: a unit is one state of one line's DP.
-const TOTAL = 150000000;
+// Work units for the whole set; a unit is one state of one line's DP.
+const TOTAL = 600000000;
+// No single instance may take more than this share of it, so one hard board
+// cannot starve the nine after it.
+const PER_PUZZLE = 0.4;
 
 type Puzzle = {
   w: number;
@@ -29,19 +33,55 @@ type Puzzle = {
 };
 
 class Budget {
-  limit: number;
   used: number = 0;
-  constructor(limit: number) {
+  limit: number;
+  start: number;
+  cap: number;
+  constructor(limit: number, start: number, cap: number) {
     this.limit = limit;
+    this.start = start;
+    this.cap = cap;
   }
   left(): boolean {
-    return this.used <= this.limit;
+    return this.used < this.limit && this.used - this.start < this.cap;
   }
   spend(n: number): boolean {
     this.used += n;
     return this.left();
   }
 }
+
+// Reused buffers: a line solve allocates nothing once they are big enough.
+class Scratch {
+  F: Uint8Array = new Uint8Array(1024);
+  B: Uint8Array = new Uint8Array(1024);
+  nf: Int32Array = new Int32Array(128);
+  ne: Int32Array = new Int32Array(128);
+  cv: Int32Array = new Int32Array(128);
+  me: Uint8Array = new Uint8Array(128);
+  take(size: number, n: number): void {
+    if (this.F.length < size) {
+      this.F = new Uint8Array(size);
+      this.B = new Uint8Array(size);
+    } else {
+      this.F.fill(0, 0, size);
+      this.B.fill(0, 0, size);
+    }
+    if (this.nf.length < n + 1) {
+      this.nf = new Int32Array(n + 1);
+      this.ne = new Int32Array(n + 1);
+    }
+    if (this.cv.length < n + 1) {
+      this.cv = new Int32Array(n + 1);
+      this.me = new Uint8Array(n + 1);
+    } else {
+      this.cv.fill(0, 0, n + 1);
+      this.me.fill(0, 0, n);
+    }
+  }
+}
+
+const SCRATCH = new Scratch();
 
 function clueOf(line: string): number[] {
   const out: number[] = [];
@@ -81,32 +121,45 @@ function parse(text: string): Puzzle {
   return { w, h, rows, cols, rowIdx, colIdx, cells: w * h };
 }
 
-// One line, solved exactly: -1 when no arrangement fits the cells already
-// decided, 0 when nothing new is decided, 1 when a cell was.
-function line(b: Uint8Array, idx: Int32Array, blocks: number[], n: number, budget: Budget): number {
+// One line solved exactly: -1 when no arrangement fits the cells already
+// decided, 0 when nothing new is decided, 1 when a cell was (and where).
+function line(
+  b: Uint8Array,
+  idx: Int32Array,
+  blocks: number[],
+  n: number,
+  budget: Budget,
+  changed: number[],
+): number {
   const m = blocks.length;
   const M = m + 1;
-  const noFill = new Int32Array(n + 1);
-  const noEmpty = new Int32Array(n + 1);
-  for (let k = 0; k < n; k++) {
-    const v = b[idx[k]];
-    noFill[k + 1] = noFill[k] + (v === EMPTY ? 1 : 0);
-    noEmpty[k + 1] = noEmpty[k] + (v === FILLED ? 1 : 0);
-  }
-  const allFill = (a: number, z: number) => noFill[z] - noFill[a] === 0;
-  const allEmpty = (i: number) => noEmpty[i + 1] - noEmpty[i] === 0;
-
   const size = (n + 1) * M;
   if (!budget.spend(size)) return 1; // out of budget: decide nothing
+  const sc = SCRATCH;
+  sc.take(size, n);
+  const F = sc.F;
+  const B = sc.B;
+  const nf = sc.nf;
+  const ne = sc.ne;
+  const cv = sc.cv;
+  const me = sc.me;
 
-  // F[i][j]: blocks 0..j-1 fit in cells 0..i-1 with cell i-1 empty
-  const F = new Uint8Array(size);
+  for (let k = 0; k < n; k++) {
+    const v = b[idx[k]];
+    nf[k + 1] = nf[k] + (v === EMPTY ? 1 : 0);
+    ne[k + 1] = ne[k] + (v === FILLED ? 1 : 0);
+  }
+  const allFill = (a: number, z: number) => nf[z] - nf[a] === 0;
+  const allEmpty = (i: number) => ne[i + 1] - ne[i] === 0;
+
+  // F[i*M+j]: blocks 0..j-1 fit in cells 0..i-1 with cell i-1 empty
   F[0] = 1;
   for (let i = 0; i < n; i++) {
     const base = i * M;
+    const empty = allEmpty(i);
     for (let j = 0; j <= m; j++) {
       if (!F[base + j]) continue;
-      if (allEmpty(i)) F[base + M + j] = 1;
+      if (empty) F[base + M + j] = 1;
       if (j < m) {
         const e = i + blocks[j];
         if (e <= n && allFill(i, e)) {
@@ -118,50 +171,47 @@ function line(b: Uint8Array, idx: Int32Array, blocks: number[], n: number, budge
   }
   if (!F[n * M + m]) return -1;
 
-  // B[i][j]: from that state the rest of the line can be finished
-  const B = new Uint8Array(size);
+  // B[i*M+j]: from that state the rest of the line can be finished
   B[n * M + m] = 1;
   for (let i = n; i >= 0; i--) {
     const base = i * M;
+    const empty = i < n && allEmpty(i);
     for (let j = m; j >= 0; j--) {
       if (i === n && j === m) continue;
       let v = 0;
-      if (i < n) {
-        if (allEmpty(i) && B[base + M + j]) v = 1;
-        if (!v && j < m) {
-          const e = i + blocks[j];
-          if (e <= n && allFill(i, e)) {
-            if (e === n) {
-              if (j + 1 === m && B[n * M + m]) v = 1;
-            } else if (allEmpty(e) && B[(e + 1) * M + j + 1]) v = 1;
-          }
+      if (empty && B[base + M + j]) v = 1;
+      if (!v && i < n && j < m) {
+        const e = i + blocks[j];
+        if (e <= n && allFill(i, e)) {
+          if (e === n) {
+            if (j + 1 === m && B[n * M + m]) v = 1;
+          } else if (allEmpty(e) && B[(e + 1) * M + j + 1]) v = 1;
         }
       }
       B[base + j] = v;
     }
   }
 
-  // walk the arrangements that reach the end: a cell some of them fill is open,
-  // a cell none of them leave out must be filled
-  const cover = new Int32Array(n + 1);
-  const mayBeEmpty = new Uint8Array(n);
+  // walk the arrangements that reach the end: a cell none of them leave out
+  // must be filled, a cell none of them fill must be empty
   for (let i = 0; i < n; i++) {
     const base = i * M;
+    const empty = allEmpty(i);
     for (let j = 0; j <= m; j++) {
       if (!F[base + j] || !B[base + j]) continue;
-      if (allEmpty(i) && B[base + M + j]) mayBeEmpty[i] = 1;
+      if (empty && B[base + M + j]) me[i] = 1;
       if (j < m) {
         const e = i + blocks[j];
         if (e <= n && allFill(i, e)) {
           if (e === n) {
             if (j + 1 === m && B[n * M + m]) {
-              cover[i]++;
-              cover[n]--;
+              cv[i]++;
+              cv[n]--;
             }
           } else if (allEmpty(e) && B[(e + 1) * M + j + 1]) {
-            cover[i]++;
-            cover[e]--;
-            mayBeEmpty[e] = 1;
+            cv[i]++;
+            cv[e]--;
+            me[e] = 1;
           }
         }
       }
@@ -169,47 +219,66 @@ function line(b: Uint8Array, idx: Int32Array, blocks: number[], n: number, budge
   }
 
   let cov = 0;
-  let changed = 0;
+  let changedAny = 0;
   for (let k = 0; k < n; k++) {
-    cov += cover[k];
+    cov += cv[k];
     const at = idx[k];
     const v = b[at];
-    if (cov > 0 && !mayBeEmpty[k]) {
+    if (cov > 0 && !me[k]) {
       if (v === EMPTY) return -1;
       if (v === UND) {
         b[at] = FILLED;
-        changed = 1;
+        changed.push(at);
+        changedAny = 1;
       }
-    } else if (cov === 0 && mayBeEmpty[k]) {
+    } else if (cov === 0 && me[k]) {
       if (v === FILLED) return -1;
       if (v === UND) {
         b[at] = EMPTY;
-        changed = 1;
+        changed.push(at);
+        changedAny = 1;
       }
-    } else if (cov === 0 && !mayBeEmpty[k]) {
+    } else if (cov === 0 && !me[k]) {
       return -1;
     }
   }
-  return changed;
+  return changedAny;
 }
 
-// -1 contradiction, 0 fixpoint reached, 1 open (no change, or no budget left)
+let INQ: Uint8Array = new Uint8Array(0);
+const QUEUE: number[] = [];
+const CHANGED: number[] = [];
+
+// -1 contradiction, 0 fixpoint reached, 1 open (no budget left)
 function propagate(p: Puzzle, b: Uint8Array, budget: Budget): number {
-  let changed = 1;
-  let sweeps = 0;
-  while (changed) {
+  const total = p.h + p.w;
+  if (INQ.length < total) INQ = new Uint8Array(total);
+  const inq = INQ;
+  inq.fill(0, 0, total);
+  QUEUE.length = 0;
+  for (let i = 0; i < total; i++) {
+    QUEUE.push(i);
+    inq[i] = 1;
+  }
+  while (QUEUE.length > 0) {
     if (!budget.left()) return 1;
-    if (++sweeps > 300) return 1;
-    changed = 0;
-    for (let i = 0; i < p.h; i++) {
-      const r = line(b, p.rowIdx[i], p.rows[i], p.w, budget);
-      if (r < 0) return -1;
-      changed |= r;
-    }
-    for (let k = 0; k < p.w; k++) {
-      const r = line(b, p.colIdx[k], p.cols[k], p.h, budget);
-      if (r < 0) return -1;
-      changed |= r;
+    const k = QUEUE.pop() as number;
+    inq[k] = 0;
+    CHANGED.length = 0;
+    let r: number;
+    if (k < p.h) r = line(b, p.rowIdx[k], p.rows[k], p.w, budget, CHANGED);
+    else r = line(b, p.colIdx[k - p.h], p.cols[k - p.h], p.h, budget, CHANGED);
+    if (r < 0) return -1;
+    if (r === 0) continue;
+    const row = k < p.h;
+    for (const at of CHANGED) {
+      const y = (at / p.w) | 0;
+      const x = at - y * p.w;
+      const next = row ? p.h + x : y;
+      if (!inq[next]) {
+        inq[next] = 1;
+        QUEUE.push(next);
+      }
     }
   }
   return 0;
@@ -223,31 +292,32 @@ function solved(p: Puzzle, b: Uint8Array): boolean {
 // The middle undecided cell of the tightest line: fewest open cells branches
 // least, and the middle is the cell both directions constrain most.
 function pick(p: Puzzle, b: Uint8Array): number {
-  let bestKind = 0; // 0 none, 1 row, 2 column
-  let bestAt = -1;
-  let bestOpen = 1 << 30;
+  let kind = 0;
+  let at = -1;
+  let best = 1 << 30;
   for (let i = 0; i < p.h; i++) {
     let open = 0;
-    for (let k = 0; k < p.w; k++) if (b[i * p.w + k] === UND) open++;
-    if (open > 0 && open < bestOpen) {
-      bestOpen = open;
-      bestKind = 1;
-      bestAt = i;
+    const row = i * p.w;
+    for (let k = 0; k < p.w; k++) if (b[row + k] === UND) open++;
+    if (open > 0 && open < best) {
+      best = open;
+      kind = 1;
+      at = i;
     }
   }
   for (let k = 0; k < p.w; k++) {
     let open = 0;
     for (let i = 0; i < p.h; i++) if (b[i * p.w + k] === UND) open++;
-    if (open > 0 && open < bestOpen) {
-      bestOpen = open;
-      bestKind = 2;
-      bestAt = k;
+    if (open > 0 && open < best) {
+      best = open;
+      kind = 2;
+      at = k;
     }
   }
-  if (bestKind === 1) {
-    const row = bestAt * p.w;
-    let mid = -1;
-    let dist = 1 << 30;
+  let mid = -1;
+  let dist = 1 << 30;
+  if (kind === 1) {
+    const row = at * p.w;
     for (let k = 0; k < p.w; k++) {
       if (b[row + k] !== UND) continue;
       const d = Math.abs(2 * k - p.w + 1);
@@ -256,29 +326,24 @@ function pick(p: Puzzle, b: Uint8Array): number {
         mid = row + k;
       }
     }
-    return mid;
-  }
-  if (bestKind === 2) {
-    let mid = -1;
-    let dist = 1 << 30;
+  } else if (kind === 2) {
     for (let i = 0; i < p.h; i++) {
-      const at = i * p.w + bestAt;
-      if (b[at] !== UND) continue;
+      const c = i * p.w + at;
+      if (b[c] !== UND) continue;
       const d = Math.abs(2 * i - p.h + 1);
       if (d < dist) {
         dist = d;
-        mid = at;
+        mid = c;
       }
     }
-    return mid;
   }
-  return -1;
+  return mid;
 }
 
-// A value whose line cannot be finished is a fact: decide it and move on.
-// Returns -1 contradiction, 0 nothing deduced, 1 a cell decided.
+// A value whose line cannot be finished is a fact: decide it and go on.
+// -1 contradiction, 0 nothing deduced, 1 a cell decided.
 function probe(p: Puzzle, b: Uint8Array, budget: Budget): number {
-  const tries = 10;
+  const tries = 24;
   let tried = 0;
   for (let at = 0; at < p.cells && tried < tries; at++) {
     if (b[at] !== UND) continue;
@@ -309,7 +374,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number): number
     const r = propagate(p, b, budget);
     if (r < 0) return -1;
     if (solved(p, b)) return 1;
-    if (!budget.left() || depth > 40) return 0;
+    if (!budget.left() || depth > 64) return 0;
     const d = probe(p, b, budget);
     if (d < 0) return -1;
     if (d === 0) break;
@@ -320,8 +385,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number): number
     if (!budget.left()) return 0;
     const copy = b.slice();
     copy[at] = v;
-    const r = search(p, copy, budget, depth + 1);
-    if (r === 1) {
+    if (search(p, copy, budget, depth + 1) === 1) {
       b.set(copy);
       return 1;
     }
@@ -333,7 +397,8 @@ function render(p: Puzzle, b: Uint8Array): string {
   const out: string[] = [];
   for (let i = 0; i < p.h; i++) {
     let s = "";
-    for (let k = 0; k < p.w; k++) s += b[i * p.w + k] === FILLED ? "#" : ".";
+    const row = i * p.w;
+    for (let k = 0; k < p.w; k++) s += b[row + k] === FILLED ? "#" : ".";
     out.push(s);
   }
   return out.join("\n") + "\n";
@@ -357,32 +422,32 @@ function dirs(dir: string): string[] {
 
 function main(): void {
   const list = dirs(IN);
-  const work: { id: string; p: Puzzle }[] = [];
-  let area = 0;
+  const work: { id: string; text: string }[] = [];
   for (const id of list) {
-    let text = "";
     try {
-      text = readFileSync(`${IN}/${id}/puzzle.txt`, "utf8");
+      work.push({ id, text: readFileSync(`${IN}/${id}/puzzle.txt`, "utf8") });
     } catch {
-      continue;
+      // an instance with no puzzle is not this program's to answer
     }
-    const p = parse(text);
-    if (p.cells <= 0) continue;
-    work.push({ id, p });
-    area += p.cells;
   }
+  // the shared ledger: what one board leaves over, the next one spends
+  const ledger = new Budget(TOTAL, 0, TOTAL);
+  const cap = Math.floor(TOTAL * PER_PUZZLE);
   for (const item of work) {
-    const p = item.p;
-    const share = 2000000 + Math.floor((TOTAL * p.cells) / Math.max(1, area));
-    const budget = new Budget(share);
-    const b = new Uint8Array(p.cells);
+    const p = parse(item.text);
     let text = "";
-    try {
-      search(p, b, budget, 0);
-    } catch {
-      // an answer every instance is worth more than none: fall through
+    if (p.cells > 0) {
+      const budget = new Budget(TOTAL, ledger.used, cap);
+      budget.used = ledger.used;
+      const b = new Uint8Array(p.cells);
+      try {
+        search(p, b, budget, 0);
+      } catch {
+        // an answer in the right format beats none, whatever happened
+      }
+      ledger.used = budget.used;
+      text = render(p, b);
     }
-    text = render(p, b);
     mkdirSync(`${OUT}/${item.id}`, { recursive: true });
     writeFileSync(`${OUT}/${item.id}/solution.txt`, text);
   }

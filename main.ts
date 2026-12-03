@@ -489,6 +489,7 @@ function projectInto(
   idx: Int32Array,
   blocks: number[],
   n: number,
+  lam: number,
   budget: Budget,
 ): number {
   const m = blocks.length;
@@ -514,10 +515,10 @@ function projectInto(
   const emptyCost = (a: number, z: number) => sumEmpty[z] - sumEmpty[a];
   const fillCost = (a: number, z: number) => sumFill[z] - sumFill[a];
   const canEmpty = (i: number) => vals[idx[i]] !== 1; // not pinned filled
-  const spanFill = (a: number, z: number) => {
-    for (let k = a; k < z; k++) if (vals[idx[k]] === 0) return false;
-    return true;
-  };
+  const zero = sc.nf; // prefix count of exactly-zero cells, borrowed
+  zero[0] = 0;
+  for (let k = 0; k < n; k++) zero[k + 1] = zero[k] + (vals[idx[k]] === 0 ? 1 : 0);
+  const spanFill = (a: number, z: number) => zero[z] === zero[a];
   cost[0] = 0;
   let endCost = Infinity;
   let endI = -1;
@@ -563,8 +564,9 @@ function projectInto(
   let moved = 0;
   const set = (k: number, v: number) => {
     const at = idx[k];
-    const d = Math.abs(vals[at] - v);
-    vals[at] = v;
+    const old = vals[at];
+    const d = Math.abs(old - v);
+    vals[at] = old + lam * (v - old); // damped: land partway, not on top
     if (d > moved) moved = d;
   };
   if (viaEnd) {
@@ -619,13 +621,16 @@ function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
     let still = 0;
     for (let sweep = 0; sweep < RELAX_SWEEPS; sweep++) {
       if (!budget.left()) return 0;
+      // the step decays over the attempt: full jumps oscillate on the hard
+      // boards, half-steps settle
+      const lam = 1 - 0.45 * (sweep / RELAX_SWEEPS);
       let moved = 0;
       for (let y = 0; y < p.h; y++) {
-        const d = projectInto(r, p.rowIdx[y], p.rows[y], p.w, budget);
+        const d = projectInto(r, p.rowIdx[y], p.rows[y], p.w, lam, budget);
         if (d > moved) moved = d;
       }
       for (let x = 0; x < p.w; x++) {
-        const d = projectInto(c, p.colIdx[x], p.cols[x], p.h, budget);
+        const d = projectInto(c, p.colIdx[x], p.cols[x], p.h, lam, budget);
         if (d > moved) moved = d;
       }
       for (let i = 0; i < p.cells; i++) {
@@ -898,6 +903,11 @@ class Arranger {
 function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: number[] | null): number {
   if (depth > 0) DIAG_NODES++;
   if (depth > DIAG_MAXD) DIAG_MAXD = depth;
+  // The relaxation runs twice at the root: once on the board as line solving
+  // left it, and once more after the probing has tightened it as far as it
+  // goes.  It must not re-run on every tier cycle -- its spend would starve
+  // the tiers that it is meant to spare.
+  if (depth === 0 && relax(p, b, budget) === 1) return 1;
   const probeCap = Math.floor((budget.cap * PROBE_CAP_NUM) / 100);
   const nodeProbeCap = Math.floor((budget.cap * NODE_PROBE_CAP_NUM) / 100);
   let start = seeds;
@@ -914,10 +924,6 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       // probing; what is left goes to the search.  Without the cap the tiers
       // trickle a cell a pass and the search never gets a turn.
       if (budget.used - budget.start >= probeCap) break;
-      // The relaxation first: a divide-and-concur sweep costs less than one
-      // propagate, and when it lands on a fixed point the board is done
-      // without any search.  It re-runs as the board tightens.
-      if (relax(p, b, budget) === 1) return 1;
       // A board whose tightest line is still worth over ROOT_PROBE_GATE
       // arrangements is individually loose: its lines refute almost nothing,
       // and a probing pass there is pure spend.  The search tightens the
@@ -986,6 +992,9 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
     }
     break;
   }
+  // A second relaxation on the tightened board, root only: the probing has
+  // pinned what it could, and a fixed point may now be within reach.
+  if (depth === 0 && relax(p, b, budget) === 1) return 1;
   // Branch on the tightest line, and let the mode rest on the count the
   // Arranger itself just computed from the grid as it stands: a stored count
   // is only ever a floor, and branching on one that lies low is how a whole

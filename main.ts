@@ -248,17 +248,29 @@ function line(
 let INQ: Uint8Array = new Uint8Array(0);
 const QUEUE: number[] = [];
 const CHANGED: number[] = [];
+const DIRTY: number[] = [];
 
-// -1 contradiction, 0 fixpoint reached, 1 open (no budget left)
-function propagate(p: Puzzle, b: Uint8Array, budget: Budget): number {
+// -1 contradiction, 0 fixpoint reached, 1 open (no budget left).
+// With `seeds` the queue starts at those lines instead of all of them, which is
+// what a branch needs: only the lines a changed cell crosses can have moved.
+function propagate(p: Puzzle, b: Uint8Array, budget: Budget, seeds: number[] | null): number {
   const total = p.h + p.w;
   if (INQ.length < total) INQ = new Uint8Array(total);
   const inq = INQ;
   inq.fill(0, 0, total);
   QUEUE.length = 0;
-  for (let i = 0; i < total; i++) {
-    QUEUE.push(i);
-    inq[i] = 1;
+  if (seeds === null) {
+    for (let i = 0; i < total; i++) {
+      QUEUE.push(i);
+      inq[i] = 1;
+    }
+  } else {
+    for (const s of seeds) {
+      if (!inq[s]) {
+        inq[s] = 1;
+        QUEUE.push(s);
+      }
+    }
   }
   while (QUEUE.length > 0) {
     if (!budget.left()) return 1;
@@ -368,36 +380,45 @@ function localProbe(p: Puzzle, b: Uint8Array, budget: Budget): number {
       }
       if (!budget.left()) break;
     }
+    if (!budget.left()) return progress; // a half-tested cell proves nothing
     if (!canFill && !canEmpty) return -1;
     if (!canFill) {
       b[at] = EMPTY;
       progress = 1;
+      DIRTY.push(y, p.h + x);
     } else if (!canEmpty) {
       b[at] = FILLED;
       progress = 1;
+      DIRTY.push(y, p.h + x);
     }
   }
   return progress;
 }
 
 // 1 solved, 0 given up, -1 contradiction
-function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number): number {
+function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: number[] | null): number {
+  let start = seeds;
   for (;;) {
-    const r = propagate(p, b, budget);
+    const r = propagate(p, b, budget, start);
+    start = null;
     if (r < 0) return -1;
     if (solved(p, b)) return 1;
     if (!budget.left() || depth > 64) return 0;
+    DIRTY.length = 0;
     const d = localProbe(p, b, budget);
     if (d < 0) return -1;
     if (d === 0) break;
+    start = DIRTY.slice();
   }
   const at = pick(p, b);
   if (at < 0) return solved(p, b) ? 1 : 0;
+  const y = (at / p.w) | 0;
+  const cross = [y, p.h + (at - y * p.w)];
   for (const v of [FILLED, EMPTY]) {
     if (!budget.left()) return 0;
     const copy = b.slice();
     copy[at] = v;
-    if (search(p, copy, budget, depth + 1) === 1) {
+    if (search(p, copy, budget, depth + 1, cross) === 1) {
       b.set(copy);
       return 1;
     }
@@ -453,7 +474,7 @@ function main(): void {
       budget.used = ledger.used;
       const b = new Uint8Array(p.cells);
       try {
-        search(p, b, budget, 0);
+        search(p, b, budget, 0, null);
       } catch {
         // an answer in the right format beats none, whatever happened
       }

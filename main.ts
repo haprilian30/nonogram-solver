@@ -39,8 +39,8 @@ const PROBE_CELLS_NODE = 32;
 const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
 const ARR_MAX = 32; // branch by whole arrangements up to here, by cell beyond
-const RELAX_SWEEPS = 250; // Douglas-Rachford iterations per attempt
-const RELAX_ATTEMPTS = 6; // perturbed restarts of the relaxation
+const RELAX_SWEEPS = 150; // Douglas-Rachford iterations per attempt
+const RELAX_ATTEMPTS = 16; // perturbed restarts of the relaxation
 const NODE_DEEP_GATE = 512; // a node probes deep only up to this branch width
 const NODE_CHEAP_GATE = 1000000; // a node cheap-probes only up to this width
 const ROOT_PROBE_GATE = 1000000000; // the root skips probing past this width
@@ -629,12 +629,15 @@ function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
       for (let i = 0; i < p.cells; i++) u[i] = 2 * w[i] - x[i];
       for (let k = 0; k < p.w; k++) projectInto(u, p.colIdx[k], p.cols[k], p.h, 1, budget);
       let drift = 0;
+      // the relaxation factor cycles: a full step and a softer one alternate,
+      // which is what keeps the iterate from settling on a wrong limit
+      const beta = it % 2 === 0 ? 1 : 0.85;
       for (let i = 0; i < p.cells; i++) {
         if (b[i] !== UND) {
           x[i] = b[i] === FILLED ? 1 : 0;
           continue;
         }
-        const nx = x[i] + (u[i] - x[i]);
+        const nx = x[i] + beta * (u[i] - x[i]);
         x[i] = nx < 0 ? 0 : nx > 1 ? 1 : nx;
         const d = Math.abs(u[i] - w[i]);
         if (d > drift) drift = d;

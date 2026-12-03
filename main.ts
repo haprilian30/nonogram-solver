@@ -446,6 +446,31 @@ function render(p: Puzzle, b: Uint8Array): string {
   return out.join("\n") + "\n";
 }
 
+// The clues, read back off the grid: a solver that reports itself done on a
+// grid that does not satisfy them has a bug in a line solve, and this says so.
+function valid(p: Puzzle, b: Uint8Array): boolean {
+  const runs = (get: (j: number) => number, n: number, want: number[]): boolean => {
+    const out: number[] = [];
+    let run = 0;
+    for (let j = 0; j < n; j++) {
+      if (b[get(j)] === FILLED) run++;
+      else if (run > 0) {
+        out.push(run);
+        run = 0;
+      }
+    }
+    if (run > 0) out.push(run);
+    return out.join(",") === want.join(",");
+  };
+  for (let i = 0; i < p.h; i++) {
+    if (!runs((j) => i * p.w + j, p.w, p.rows[i])) return false;
+  }
+  for (let k = 0; k < p.w; k++) {
+    if (!runs((i) => i * p.w + k, p.h, p.cols[k])) return false;
+  }
+  return true;
+}
+
 function dirs(dir: string): string[] {
   try {
     return readdirSync(dir)
@@ -496,6 +521,9 @@ function main(): void {
     ledger.used = budget.used;
     mkdirSync(`${OUT}/${item.id}`, { recursive: true });
     writeFileSync(`${OUT}/${item.id}/solution.txt`, render(p, b));
+    console.log(
+      `${item.id} ${p.w}x${p.h} units ${budget.used - (budget.start)} solved ${solved(p, b) ? 1 : 0} valid ${valid(p, b) ? 1 : 0}`,
+    );
   }
 }
 

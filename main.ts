@@ -299,8 +299,11 @@ function solved(p: Puzzle, b: Uint8Array): boolean {
 }
 
 // The middle undecided cell of the tightest line: fewest open cells branches
-// least, and the middle is the cell both directions constrain most.
-function pick(p: Puzzle, b: Uint8Array): number {
+// least, and the middle is the cell both directions constrain most.  A scan of
+// the board is charged to the ledger, or the search would run millions of
+// nodes that never show up in the count.
+function pick(p: Puzzle, b: Uint8Array, budget: Budget): number {
+  if (!budget.spend(p.cells)) return -1;
   let kind = 0;
   let at = -1;
   let best = 1 << 30;
@@ -416,8 +419,8 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
     if (solved(p, b)) return 1;
     if (!budget.left() || depth > 400) return 0;
   }
-  const at = pick(p, b);
-  if (at < 0) return solved(p, b) ? 1 : 0;
+  const at = pick(p, b, budget);
+  if (at < 0) return 0;
   const y = (at / p.w) | 0;
   const cross = [y, p.h + (at - y * p.w)];
   for (const v of [FILLED, EMPTY]) {

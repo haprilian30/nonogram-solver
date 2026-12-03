@@ -38,9 +38,10 @@ const PROBE_LINES_NODE = 8;
 const PROBE_CELLS_NODE = 32;
 const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
-const ARR_MAX = 8; // branch by whole arrangements up to here, by cell beyond
+const ARR_MAX = 32; // branch by whole arrangements up to here, by cell beyond
 const NODE_DEEP_GATE = 512; // a node probes deep only up to this branch width
-const PROBE_CAP_NUM = 45; // the root's probing tiers stop at this % of the share
+const PROBE_CAP_NUM = 70; // the root's probing tiers stop at this % of the share
+const NODE_PROBE_CAP_NUM = 85; // a node's deep probing stops at this % of the share
 
 // What the practice run spent where, printed to stderr after each instance.
 let DIAG_NODES = 0;
@@ -49,6 +50,7 @@ let DIAG_PROBES = 0;
 let DIAG_LB = 0;
 let DIAG_CB = 0;
 let DIAG_PROBE_UNITS = 0;
+let DIAG_OC = -1; // open cells left at the first branch decision
 
 type Puzzle = {
   w: number;
@@ -209,6 +211,22 @@ function line(
   const W = n + 2;
   const size = M * W;
   LCOK = false;
+  // A line with nothing open has one arrangement and nothing to deduce; the
+  // cascade re-solves it all the same, and the full DP would be pure waste.
+  let open = false;
+  for (let k = 0; k < n; k++) {
+    if (b[idx[k]] === UND) {
+      open = true;
+      break;
+    }
+  }
+  if (!open) {
+    if (!budget.spend(n + 2)) return 1;
+    SAT = false;
+    LC = 1;
+    LCOK = true;
+    return 0;
+  }
   if (!budget.spend(size * 7 + n + 8)) return 1; // out of budget: decide nothing
   const sc = SCRATCH;
   sc.take(n, size);
@@ -718,6 +736,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
   if (depth > 0) DIAG_NODES++;
   if (depth > DIAG_MAXD) DIAG_MAXD = depth;
   const probeCap = Math.floor((budget.cap * PROBE_CAP_NUM) / 100);
+  const nodeProbeCap = Math.floor((budget.cap * NODE_PROBE_CAP_NUM) / 100);
   let start = seeds;
   let sc: Scan | null = null;
   for (;;) {
@@ -778,7 +797,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
     }
     sc = scanLines(p, b, budget, PROBE_LINES_NODE, PROBE_CELLS_NODE);
     if (sc === null) return 0;
-    if (sc.count <= NODE_DEEP_GATE && budget.used - budget.start < probeCap) {
+    if (sc.count <= NODE_DEEP_GATE && budget.used - budget.start < nodeProbeCap) {
       DIRTY.length = 0;
       d = probePass(p, b, budget, sc.cells, true);
       if (d < 0) return -1;
@@ -803,6 +822,11 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
   const idx = row ? p.rowIdx[k] : p.colIdx[k - p.h];
   const blocks = row ? p.rows[k] : p.cols[k - p.h];
   const n = row ? p.w : p.h;
+  if (DIAG_OC === -1) {
+    let oc = 0;
+    for (let i = 0; i < p.cells; i++) if (b[i] === UND) oc++;
+    DIAG_OC = oc;
+  }
   const arr = new Arranger(b, idx, blocks, n, budget);
   if (!arr.ok) return 0;
   if (arr.total() <= ARR_MAX) {
@@ -954,7 +978,7 @@ function main(): void {
       `${item.id} ${p.w}x${p.h} units ${budget.used - budget.start} solved ${solved(p, b) ? 1 : 0} valid ${valid(p, b) ? 1 : 0}`,
     );
     console.error(
-      `# ${item.id} nodes ${DIAG_NODES} maxd ${DIAG_MAXD} probes ${DIAG_PROBES} pu ${DIAG_PROBE_UNITS} lb ${DIAG_LB} cb ${DIAG_CB}`,
+      `# ${item.id} nodes ${DIAG_NODES} maxd ${DIAG_MAXD} probes ${DIAG_PROBES} pu ${DIAG_PROBE_UNITS} lb ${DIAG_LB} cb ${DIAG_CB} oc ${DIAG_OC}`,
     );
     DIAG_NODES = 0;
     DIAG_MAXD = 0;
@@ -962,6 +986,7 @@ function main(): void {
     DIAG_PROBE_UNITS = 0;
     DIAG_LB = 0;
     DIAG_CB = 0;
+    DIAG_OC = -1;
   }
 }
 

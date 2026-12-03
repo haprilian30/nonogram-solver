@@ -39,8 +39,8 @@ const PROBE_CELLS_NODE = 32;
 const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
 const ARR_MAX = 32; // branch by whole arrangements up to here, by cell beyond
-const RELAX_SWEEPS = 200; // divide-and-concur sweeps per attempt
-const RELAX_ATTEMPTS = 8; // perturbed restarts of the relaxation
+const RELAX_SWEEPS = 250; // Douglas-Rachford iterations per attempt
+const RELAX_ATTEMPTS = 6; // perturbed restarts of the relaxation
 const NODE_DEEP_GATE = 512; // a node probes deep only up to this branch width
 const NODE_CHEAP_GATE = 1000000; // a node cheap-probes only up to this width
 const ROOT_PROBE_GATE = 1000000000; // the root skips probing past this width
@@ -55,6 +55,7 @@ let DIAG_LB = 0;
 let DIAG_CB = 0;
 let DIAG_PROBE_UNITS = 0;
 let DIAG_OC = -1; // open cells left at the first branch decision
+let PROBE_DEAD = false; // the root's probing cycle found nothing: node probing sleeps
 
 type Puzzle = {
   w: number;
@@ -589,22 +590,25 @@ function projectInto(
   return moved;
 }
 
-// The relaxation: divide-and-concur over the rows and the columns.  Each line
-// is replaced by its nearest arrangement, the row copy and the column copy are
-// then averaged back together, and the sweep repeats; at a fixed point every
-// line agrees with one grid, which is a solution.  A sweep costs a weighted DP
-// a line -- less than one propagate -- so the attempts are cheap, the values
-// are perturbed deterministically between them, and a grid is only kept when
-// it truly satisfies every clue.  1 solved, 0 given up.
+// The relaxation: Douglas-Rachford over the two line sets.  x lives in the
+// grid's cells; P_A replaces every row by its nearest arrangement, P_B every
+// column by its nearest arrangement, and the step walks the reflection
+// x -> P_B(2 P_A(x) - x) -- the iteration the strong solvers on this bounty's
+// leaderboard are all variants of.  The residual, how far the two projections
+// sit apart, says how close a fixed point is: at zero, every line agrees with
+// one grid, which is a solution.  An iteration costs two projection passes --
+// less than two propagates -- the values are perturbed deterministically
+// between attempts, a stagnating attempt is dropped after 40 flat iterations,
+// and a grid is only kept when it truly satisfies every clue.  1 solved, 0
+// given up.
 function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
-  const r = new Float64Array(p.cells);
-  const c = new Float64Array(p.cells);
+  const x = new Float64Array(p.cells);
+  const w = new Float64Array(p.cells); // P_A(x)
+  const u = new Float64Array(p.cells); // P_B(2 P_A(x) - x)
   const grid = new Uint8Array(p.cells);
   for (let i = 0; i < p.cells; i++) {
     const v = b[i];
-    const t = v === FILLED ? 1 : v === EMPTY ? 0 : 0.5;
-    r[i] = t;
-    c[i] = t;
+    x[i] = v === FILLED ? 1 : v === EMPTY ? 0 : 0.5;
   }
   let seed = 0x9e3779b9;
   for (let attempt = 0; attempt < RELAX_ATTEMPTS; attempt++) {
@@ -613,40 +617,50 @@ function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
         if (b[i] !== UND) continue;
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
         const a = ((seed >>> 8) & 1023) / 1023 - 0.5;
-        const d = ((seed >>> 19) & 1023) / 1023 - 0.5;
-        r[i] = Math.min(1, Math.max(0, 0.5 + a * 0.7));
-        c[i] = Math.min(1, Math.max(0, 0.5 + d * 0.7));
+        x[i] = Math.min(1, Math.max(0, 0.5 + a * 0.8));
       }
     }
-    let still = 0;
-    for (let sweep = 0; sweep < RELAX_SWEEPS; sweep++) {
+    let best = Infinity;
+    let stale = 0;
+    for (let it = 0; it < RELAX_SWEEPS; it++) {
       if (!budget.left()) return 0;
-      // the step decays over the attempt: full jumps oscillate on the hard
-      // boards, half-steps settle
-      const lam = 1 - 0.45 * (sweep / RELAX_SWEEPS);
-      let moved = 0;
-      for (let y = 0; y < p.h; y++) {
-        const d = projectInto(r, p.rowIdx[y], p.rows[y], p.w, lam, budget);
-        if (d > moved) moved = d;
-      }
-      for (let x = 0; x < p.w; x++) {
-        const d = projectInto(c, p.colIdx[x], p.cols[x], p.h, lam, budget);
-        if (d > moved) moved = d;
-      }
+      w.set(x);
+      for (let y = 0; y < p.h; y++) projectInto(w, p.rowIdx[y], p.rows[y], p.w, 1, budget);
+      for (let i = 0; i < p.cells; i++) u[i] = 2 * w[i] - x[i];
+      for (let k = 0; k < p.w; k++) projectInto(u, p.colIdx[k], p.cols[k], p.h, 1, budget);
+      let drift = 0;
       for (let i = 0; i < p.cells; i++) {
-        if (b[i] !== UND) continue;
-        const m = (r[i] + c[i]) / 2;
-        r[i] = m;
-        c[i] = m;
+        if (b[i] !== UND) {
+          x[i] = b[i] === FILLED ? 1 : 0;
+          continue;
+        }
+        const nx = x[i] + (u[i] - x[i]);
+        x[i] = nx < 0 ? 0 : nx > 1 ? 1 : nx;
+        const d = Math.abs(u[i] - w[i]);
+        if (d > drift) drift = d;
       }
-      for (let i = 0; i < p.cells; i++) grid[i] = b[i] !== UND ? b[i] : r[i] > 0.5 ? FILLED : EMPTY;
-      if (valid(p, grid)) {
-        b.set(grid);
-        return 1;
+      if (drift < best) {
+        best = drift;
+        stale = 0;
+      } else if (++stale > 40) break;
+      const fill = (i: number) => {
+        grid[i] = b[i] !== UND ? b[i] : x[i] > 0.5 ? FILLED : EMPTY;
+      };
+      if (drift < 1e-9) {
+        for (let i = 0; i < p.cells; i++) fill(i);
+        if (valid(p, grid)) {
+          b.set(grid);
+          return 1;
+        }
+        break; // the fixed point is not a solution: try another start
       }
-      if (moved < 1e-9) {
-        if (++still >= 3) break;
-      } else still = 0;
+      if (it % 10 === 9) {
+        for (let i = 0; i < p.cells; i++) fill(i);
+        if (valid(p, grid)) {
+          b.set(grid);
+          return 1;
+        }
+      }
     }
   }
   return 0;
@@ -930,7 +944,10 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       // board, and probing wakes up at the nodes once the counts come down.
       sc = scanLines(p, b, budget, PROBE_LINES_ROOT, PROBE_CELLS_ROOT);
       if (sc === null) return 0;
-      if (sc.count > ROOT_PROBE_GATE) break;
+      if (sc.count > ROOT_PROBE_GATE) {
+        PROBE_DEAD = true;
+        break;
+      }
       // tier 1: every open cell against its own two lines
       const all = openCells(p, b, budget);
       if (all === null) return 0;
@@ -963,14 +980,15 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
         start = DIRTY.slice();
         continue;
       }
+      PROBE_DEAD = true; // a full cycle decided nothing: node probing sleeps
       break;
     }
     // a node: the tightest lines, cheap then deep, before branching -- but
     // only while the board is tight enough for a two-line refutation to have
-    // any chance; on a loose board the passes are pure spend
+    // any chance, and while the root's probing has not already come up empty
     sc = scanLines(p, b, budget, PROBE_LINES_NODE_CHEAP, PROBE_CELLS_NODE_CHEAP);
     if (sc === null) return 0;
-    if (sc.count <= NODE_CHEAP_GATE) {
+    if (sc.count <= NODE_CHEAP_GATE && (!PROBE_DEAD || sc.count <= 64)) {
       DIRTY.length = 0;
       d = probePass(p, b, budget, sc.cells, false);
       if (d < 0) return -1;
@@ -981,7 +999,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
     }
     sc = scanLines(p, b, budget, PROBE_LINES_NODE, PROBE_CELLS_NODE);
     if (sc === null) return 0;
-    if (sc.count <= NODE_DEEP_GATE && budget.used - budget.start < nodeProbeCap) {
+    if (sc.count <= NODE_DEEP_GATE && (!PROBE_DEAD || sc.count <= 64) && budget.used - budget.start < nodeProbeCap) {
       DIRTY.length = 0;
       d = probePass(p, b, budget, sc.cells, true);
       if (d < 0) return -1;
@@ -1174,6 +1192,7 @@ function main(): void {
     DIAG_LB = 0;
     DIAG_CB = 0;
     DIAG_OC = -1;
+    PROBE_DEAD = false;
   }
 }
 

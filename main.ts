@@ -39,8 +39,8 @@ const PROBE_CELLS_NODE = 32;
 const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
 const ARR_MAX = 32; // branch by whole arrangements up to here, by cell beyond
-const RELAX_SWEEPS = 150; // Douglas-Rachford iterations per attempt
-const RELAX_ATTEMPTS = 16; // perturbed restarts of the relaxation
+const RELAX_SWEEPS = 120; // belief-propagation sweeps per attempt
+const RELAX_ATTEMPTS = 6; // perturbed restarts of the relaxation
 const NODE_DEEP_GATE = 512; // a node probes deep only up to this branch width
 const NODE_CHEAP_GATE = 1000000; // a node cheap-probes only up to this width
 const ROOT_PROBE_GATE = 1000000000; // the root skips probing past this width
@@ -99,6 +99,8 @@ class Scratch {
   GB: Float64Array = new Float64Array(0);
   GC: Float64Array = new Float64Array(0);
   GI: Int32Array = new Int32Array(0); // the projection's back-pointers
+  GD: Float64Array = new Float64Array(0); // prefix log of the filled prior
+  GE: Float64Array = new Float64Array(0); // prefix log of the empty prior
   take(n: number, size: number): void {
     if (this.nf.length < n + 1) {
       this.nf = new Int32Array(n + 1);
@@ -109,6 +111,8 @@ class Scratch {
       this.GB = new Float64Array(size);
       this.GC = new Float64Array(size);
       this.GI = new Int32Array(size);
+      this.GD = new Float64Array(n + 2);
+      this.GE = new Float64Array(n + 2);
     } else {
       this.GA.fill(0, 0, size);
       this.GB.fill(0, 0, size);
@@ -479,13 +483,15 @@ function tightCells(p: Puzzle, b: Uint8Array, budget: Budget, cap: number): numb
   return list.slice(0, cap).map((t) => t.at);
 }
 
-// The nearest arrangement: the 0/1 layout of one line that minimizes the
-// squared distance to the values the line's cells currently hold, decided
-// cells pinned exactly, written back in place.  Returns the largest move it
-// made.  The DP walks the same states as the counting solve -- blocks laid
-// after an empty cell, separator folded into the landing state -- so a
-// decided cell can never be laid against its own deduction.
-function projectInto(
+// The line's marginals: for each cell, the chance it is filled under the
+// line's blocks, with the cells' current values taken as independent priors.
+// A weighted forward-backward pass over the same states the counting solve
+// walks -- additions become weight products -- gives every arrangement's
+// likelihood, the mass of arrangements leaving a cell empty, and with it the
+// marginal.  Decided cells carry priors of exactly 0 or 1 and are pinned.
+// The values take a damped step toward their marginals, in place.  Returns
+// the largest move it made.
+function lineMarginals(
   vals: Float64Array,
   idx: Int32Array,
   blocks: number[],
@@ -497,114 +503,107 @@ function projectInto(
   const M = m + 1;
   const W = n + 2;
   const size = M * W;
-  if (!budget.spend(size * 3 + n * 3 + 8)) return 0;
+  if (!budget.spend(size * 4 + n * 4 + 8)) return 0;
   const sc = SCRATCH;
   sc.take(n, size);
-  const cost = sc.GA;
-  const sumFill = sc.GB; // prefix of (1 - t)^2 over the line's cells
-  const sumEmpty = sc.GC; // prefix of t^2
-  const pre = sc.GI;
-  cost.fill(Infinity, 0, size);
-  sumEmpty[0] = 0;
-  sumFill[0] = 0;
-  for (let k = 0; k < n; k++) {
-    const v = vals[idx[k]];
-    sumEmpty[k + 1] = sumEmpty[k] + v * v;
-    const f = 1 - v;
-    sumFill[k + 1] = sumFill[k] + f * f;
-  }
-  const emptyCost = (a: number, z: number) => sumEmpty[z] - sumEmpty[a];
-  const fillCost = (a: number, z: number) => sumFill[z] - sumFill[a];
-  const canEmpty = (i: number) => vals[idx[i]] !== 1; // not pinned filled
-  const zero = sc.nf; // prefix count of exactly-zero cells, borrowed
+  const WA = sc.GA; // forward mass: blocks 0..j-1 laid, cell i-1 empty
+  const WBf = sc.GB; // forward mass: block j-1 ends exactly at cell i-1
+  const WCA = sc.GC; // backward mass: cells i..n-1 laid with blocks j..m-1
+  const lnF = sc.GD; // prefix of ln(prior filled)
+  const lnE = sc.GE; // prefix of ln(prior empty)
+  const zero = sc.nf; // prefix count of cells whose filled prior is 0
   zero[0] = 0;
-  for (let k = 0; k < n; k++) zero[k + 1] = zero[k] + (vals[idx[k]] === 0 ? 1 : 0);
+  lnF[0] = 0;
+  lnE[0] = 0;
+  for (let k = 0; k < n; k++) {
+    const t = vals[idx[k]];
+    zero[k + 1] = zero[k] + (t === 0 ? 1 : 0);
+    lnF[k + 1] = lnF[k] + (t > 0 ? Math.log(t) : 0);
+    lnE[k + 1] = lnE[k] + (t < 1 ? Math.log(1 - t) : 0);
+  }
+  // Π of the filled prior over [a, z): zero when the span holds a cell that
+  // can never be filled, otherwise the telescoped log sum
+  const spanT = (a: number, z: number) =>
+    zero[z] === zero[a] ? Math.exp(lnF[z] - lnF[a]) : 0;
+  const canEmpty = (i: number) => vals[idx[i]] !== 1;
   const spanFill = (a: number, z: number) => zero[z] === zero[a];
-  cost[0] = 0;
-  let endCost = Infinity;
-  let endI = -1;
+  WA[0] = 1;
   for (let i = 0; i < n; i++) {
+    const ew = 1 - vals[idx[i]];
     for (let j = 0; j <= m; j++) {
-      const v = cost[j * W + i];
-      if (v === Infinity) continue;
-      if (canEmpty(i)) {
-        const c2 = v + emptyCost(i, i + 1);
-        if (c2 < cost[j * W + i + 1]) {
-          cost[j * W + i + 1] = c2;
-          pre[j * W + i + 1] = 0;
-        }
-      }
+      const v = WA[j * W + i];
+      if (v === 0) continue;
+      if (canEmpty(i)) WA[j * W + i + 1] += v * ew;
       if (j < m) {
         const e = i + blocks[j];
         if (e < n && spanFill(i, e) && canEmpty(e)) {
-          const c2 = v + fillCost(i, e) + emptyCost(e, e + 1);
-          if (c2 < cost[(j + 1) * W + e + 1]) {
-            cost[(j + 1) * W + e + 1] = c2;
-            pre[(j + 1) * W + e + 1] = i + 2;
-          }
-        } else if (e === n && spanFill(i, e) && j === m - 1) {
-          const c2 = v + fillCost(i, e);
-          if (c2 < endCost) {
-            endCost = c2;
-            endI = i;
-          }
+          WA[(j + 1) * W + e + 1] += v * spanT(i, e) * (1 - vals[idx[e]]);
         }
       }
     }
   }
-  let j = m;
-  let i = n;
-  let viaEnd = false;
-  if (cost[m * W + n] <= endCost) {
-    if (cost[m * W + n] === Infinity) return 0; // cannot happen past a fixpoint
-  } else {
-    viaEnd = true;
-    j = m - 1;
-    i = endI;
-  }
-  let moved = 0;
-  const set = (k: number, v: number) => {
-    const at = idx[k];
-    const old = vals[at];
-    const d = Math.abs(old - v);
-    vals[at] = old + lam * (v - old); // damped: land partway, not on top
-    if (d > moved) moved = d;
-  };
-  if (viaEnd) {
-    for (let k = i; k < n; k++) set(k, 1);
-  }
-  while (!(j === 0 && i === 0)) {
-    const pv = pre[j * W + i];
-    if (pv === 0) {
-      set(i - 1, 0);
-      i--;
-    } else {
-      const s = pv - 2;
-      const e = i - 1;
-      set(e, 0);
-      for (let k = s; k < e; k++) set(k, 1);
-      j--;
-      i = s;
+  for (let j = 1; j <= m; j++) {
+    const len = blocks[j - 1];
+    for (let i = len; i <= n; i++) {
+      if (spanFill(i - len, i)) {
+        WBf[j * W + i] = WA[(j - 1) * W + i - len] * spanT(i - len, i);
+      }
     }
+  }
+  WCA[m * W + n] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    WCA[m * W + i] = canEmpty(i) ? WCA[m * W + i + 1] * (1 - vals[idx[i]]) : 0;
+  }
+  for (let j = m - 1; j >= 0; j--) {
+    const len = blocks[j];
+    for (let i = n; i >= 0; i--) {
+      let v = 0;
+      if (i < n && canEmpty(i)) v = WCA[j * W + i + 1] * (1 - vals[idx[i]]);
+      const e = i + len;
+      if (e <= n && spanFill(i, e)) {
+        if (e === n) {
+          if (j === m - 1) v += spanT(i, e);
+        } else if (canEmpty(e)) {
+          v += WCA[(j + 1) * W + e + 1] * spanT(i, e) * (1 - vals[idx[e]]);
+        }
+      }
+      WCA[j * W + i] = v;
+    }
+  }
+  const T = WCA[0];
+  if (!(T > 0)) return 0; // no arrangement carries any weight
+  let moved = 0;
+  for (let i = 0; i < n; i++) {
+    const at = idx[i];
+    let s = 0; // the mass of arrangements leaving cell i empty
+    const ew = 1 - vals[at];
+    if (ew > 0) {
+      for (let j = 0; j <= m; j++) {
+        const a = WA[j * W + i] + WBf[j * W + i];
+        if (a === 0) continue;
+        s += a * ew * WCA[j * W + i + 1];
+      }
+    }
+    const marg = 1 - s / T;
+    const old = vals[at];
+    const d = Math.abs(marg - old);
+    vals[at] = old + lam * (marg - old);
+    if (d > moved) moved = d;
   }
   return moved;
 }
 
-// The relaxation: Douglas-Rachford over the two line sets.  x lives in the
-// grid's cells; P_A replaces every row by its nearest arrangement, P_B every
-// column by its nearest arrangement, and the step walks the reflection
-// x -> P_B(2 P_A(x) - x) -- the iteration the strong solvers on this bounty's
-// leaderboard are all variants of.  The residual, how far the two projections
-// sit apart, says how close a fixed point is: at zero, every line agrees with
-// one grid, which is a solution.  An iteration costs two projection passes --
-// less than two propagates -- the values are perturbed deterministically
-// between attempts, a stagnating attempt is dropped after 40 flat iterations,
-// and a grid is only kept when it truly satisfies every clue.  1 solved, 0
-// given up.
+// The relaxation: iterated probabilistic line solving -- belief propagation
+// over the rows and the columns.  Every cell holds a prior, its chance of
+// being filled; every line computes its own marginals given its blocks and
+// the priors, and the priors take a damped, decaying step toward them.  Where
+// the marginals settle on 0 or 1 for every cell consistently, that grid is a
+// solution.  A sweep costs a weighted pass a line, the values are perturbed
+// deterministically between attempts, a flat attempt is dropped after three
+// sweeps, and a grid is only kept when it truly satisfies every clue.
+// 1 solved, 0 given up.
 function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
   const x = new Float64Array(p.cells);
-  const w = new Float64Array(p.cells); // P_A(x)
-  const u = new Float64Array(p.cells); // P_B(2 P_A(x) - x)
   const grid = new Uint8Array(p.cells);
   for (let i = 0; i < p.cells; i++) {
     const v = b[i];
@@ -620,50 +619,29 @@ function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
         x[i] = Math.min(1, Math.max(0, 0.5 + a * 0.8));
       }
     }
-    let best = Infinity;
-    let stale = 0;
-    for (let it = 0; it < RELAX_SWEEPS; it++) {
+    let still = 0;
+    for (let sweep = 0; sweep < RELAX_SWEEPS; sweep++) {
       if (!budget.left()) return 0;
-      w.set(x);
-      for (let y = 0; y < p.h; y++) projectInto(w, p.rowIdx[y], p.rows[y], p.w, 1, budget);
-      for (let i = 0; i < p.cells; i++) u[i] = 2 * w[i] - x[i];
-      for (let k = 0; k < p.w; k++) projectInto(u, p.colIdx[k], p.cols[k], p.h, 1, budget);
-      let drift = 0;
-      // the relaxation factor cycles: a full step and a softer one alternate,
-      // which is what keeps the iterate from settling on a wrong limit
-      const beta = it % 2 === 0 ? 1 : 0.85;
-      for (let i = 0; i < p.cells; i++) {
-        if (b[i] !== UND) {
-          x[i] = b[i] === FILLED ? 1 : 0;
-          continue;
-        }
-        const nx = x[i] + beta * (u[i] - x[i]);
-        x[i] = nx < 0 ? 0 : nx > 1 ? 1 : nx;
-        const d = Math.abs(u[i] - w[i]);
-        if (d > drift) drift = d;
+      // the step decays over the attempt: full jumps oscillate on the hard
+      // boards, half-steps settle
+      const lam = 1 - 0.45 * (sweep / RELAX_SWEEPS);
+      let moved = 0;
+      for (let y = 0; y < p.h; y++) {
+        const d = lineMarginals(x, p.rowIdx[y], p.rows[y], p.w, lam, budget);
+        if (d > moved) moved = d;
       }
-      if (drift < best) {
-        best = drift;
-        stale = 0;
-      } else if (++stale > 40) break;
-      const fill = (i: number) => {
-        grid[i] = b[i] !== UND ? b[i] : x[i] > 0.5 ? FILLED : EMPTY;
-      };
-      if (drift < 1e-9) {
-        for (let i = 0; i < p.cells; i++) fill(i);
-        if (valid(p, grid)) {
-          b.set(grid);
-          return 1;
-        }
-        break; // the fixed point is not a solution: try another start
+      for (let k = 0; k < p.w; k++) {
+        const d = lineMarginals(x, p.colIdx[k], p.cols[k], p.h, lam, budget);
+        if (d > moved) moved = d;
       }
-      if (it % 10 === 9) {
-        for (let i = 0; i < p.cells; i++) fill(i);
-        if (valid(p, grid)) {
-          b.set(grid);
-          return 1;
-        }
+      for (let i = 0; i < p.cells; i++) grid[i] = b[i] !== UND ? b[i] : x[i] > 0.5 ? FILLED : EMPTY;
+      if (valid(p, grid)) {
+        b.set(grid);
+        return 1;
       }
+      if (moved < 1e-9) {
+        if (++still >= 3) break;
+      } else still = 0;
     }
   }
   return 0;

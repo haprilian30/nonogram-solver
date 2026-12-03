@@ -17,10 +17,10 @@ const EMPTY = 1;
 const FILLED = 2;
 
 // Work units for the whole set; a unit is one state of one line's DP.
-const TOTAL = 600000000;
+const TOTAL = 800000000;
 // No single instance may take more than this share of it, so one hard board
 // cannot starve the nine after it.
-const PER_PUZZLE = 0.4;
+const PER_PUZZLE = 0.35;
 
 type Puzzle = {
   w: number;
@@ -340,32 +340,44 @@ function pick(p: Puzzle, b: Uint8Array): number {
   return mid;
 }
 
-// A value whose line cannot be finished is a fact: decide it and go on.
+// A value whose row or column cannot be finished is a fact.  Only the two
+// lines the cell sits on are solved, so a whole pass over the board costs about
+// what a dozen full propagations would.
 // -1 contradiction, 0 nothing deduced, 1 a cell decided.
-function probe(p: Puzzle, b: Uint8Array, budget: Budget): number {
-  const tries = 24;
-  let tried = 0;
-  for (let at = 0; at < p.cells && tried < tries; at++) {
+function localProbe(p: Puzzle, b: Uint8Array, budget: Budget): number {
+  let progress = 0;
+  for (let at = 0; at < p.cells; at++) {
     if (b[at] !== UND) continue;
-    tried++;
-    const f = b.slice();
-    f[at] = FILLED;
-    if (propagate(p, f, budget) < 0) {
-      if (!budget.left()) return 0;
+    if (!budget.left()) return progress;
+    const y = (at / p.w) | 0;
+    const x = at - y * p.w;
+    let canFill = false;
+    let canEmpty = false;
+    for (const v of [FILLED, EMPTY]) {
+      const t = b.slice();
+      t[at] = v;
+      CHANGED.length = 0;
+      const r1 = line(t, p.rowIdx[y], p.rows[y], p.w, budget, CHANGED);
+      if (r1 >= 0) {
+        CHANGED.length = 0;
+        const r2 = line(t, p.colIdx[x], p.cols[x], p.h, budget, CHANGED);
+        if (r2 >= 0) {
+          if (v === FILLED) canFill = true;
+          else canEmpty = true;
+        }
+      }
+      if (!budget.left()) break;
+    }
+    if (!canFill && !canEmpty) return -1;
+    if (!canFill) {
       b[at] = EMPTY;
-      return 1;
-    }
-    if (!budget.left()) return 0;
-    const e = b.slice();
-    e[at] = EMPTY;
-    if (propagate(p, e, budget) < 0) {
-      if (!budget.left()) return 0;
+      progress = 1;
+    } else if (!canEmpty) {
       b[at] = FILLED;
-      return 1;
+      progress = 1;
     }
-    if (!budget.left()) return 0;
   }
-  return 0;
+  return progress;
 }
 
 // 1 solved, 0 given up, -1 contradiction
@@ -375,7 +387,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number): number
     if (r < 0) return -1;
     if (solved(p, b)) return 1;
     if (!budget.left() || depth > 64) return 0;
-    const d = probe(p, b, budget);
+    const d = localProbe(p, b, budget);
     if (d < 0) return -1;
     if (d === 0) break;
   }

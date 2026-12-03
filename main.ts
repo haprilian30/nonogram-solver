@@ -20,8 +20,10 @@ const UND = 0;
 const EMPTY = 1;
 const FILLED = 2;
 
-// Work units for the whole set; a unit is one state of one line's DP.
-const TOTAL = 12000000000;
+// Work units for the whole set; a unit is one state of one line's DP.  The
+// practice grader measured this ledger at about 33 s of wall time, which
+// leaves the 60 s brief a wide margin even on a slower machine.
+const TOTAL = 7000000000;
 
 // Probing runs in tiers.  The cheap tier tries every open cell against its own
 // two lines only, which refutes a value for the price of two line solves; the
@@ -40,7 +42,7 @@ const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
 const ARR_MAX = 32; // branch by whole arrangements up to here, by cell beyond
 const RELAX_SWEEPS = 120; // belief-propagation sweeps per attempt
-const RELAX_ATTEMPTS = 6; // perturbed restarts of the relaxation
+const RELAX_ATTEMPTS = 4; // perturbed restarts of the relaxation
 const NODE_DEEP_GATE = 512; // a node probes deep only up to this branch width
 const NODE_CHEAP_GATE = 1000000; // a node cheap-probes only up to this width
 const ROOT_PROBE_GATE = 1000000000; // the root skips probing past this width

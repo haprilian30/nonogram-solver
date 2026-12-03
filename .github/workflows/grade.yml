@@ -77,13 +77,44 @@ jobs:
           } >> "$R"
           wc -c main.ts LICENSE README.md >> "$R" 2>&1
           echo '```' >> "$R"
+      - name: The house baseline on the same set
+        run: |
+          set +e
+          K=${KIT%/}
+          B=$(ls -d "${K%/}"/baselines/*/ | head -1)
+          R=.probe/baseline.md
+          {
+            echo "# house baseline on the practice set"
+            echo
+            echo "## its layout"
+            echo '```'
+            ls -R "$B"
+            echo '```'
+          } > "$R"
+          rm -rf /input/* /output/*
+          cp -r "${K%/}/practice/input/." /input/
+          if [ -f "$B/bot/main.ts" ]; then D="$B/bot"; elif [ -f "$B/main.ts" ]; then D="$B"; else D=""; fi
+          if [ -n "$D" ]; then
+            echo "## its run" >> "$R"
+            echo '```' >> "$R"
+            start=$SECONDS
+            (cd "$D" && MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node main.ts) >> "$R" 2>&1
+            echo "exit $? after $((SECONDS - start)) s" >> "$R"
+            echo '```' >> "$R"
+          else
+            echo "no main.ts at the baseline root or under bot/; see its layout above" >> "$R"
+          fi
+          echo "## what the clues say" >> "$R"
+          echo '```' >> "$R"
+          node tools/check.mjs /input /output >> "$R" 2>&1
+          echo '```' >> "$R"
           cat "$R"
       - name: Publish the grade
         if: always()
         run: |
           git config user.name "grade"
           git config user.email "grade@users.noreply.github.com"
-          git add .probe/grade.md
+          git add .probe/grade.md .probe/baseline.md
           git diff --cached --quiet && echo "no change" && exit 0
           git commit -m "grade: the practice set, solved and checked"
           git push

@@ -39,7 +39,7 @@ const PROBE_LINES_ROOT = 8;
 const PROBE_CELLS_ROOT = 256;
 const PROBE_CELLS_ROOT_ALL = 192;
 const PROBE_LINES_NODE = 8;
-const PROBE_CELLS_NODE = 96;
+const PROBE_CELLS_NODE = 32;
 const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
 const ARR_MAX = 8; // branch by whole arrangements up to here, by cell beyond
@@ -642,18 +642,9 @@ class Arranger {
       const ca = this.ca;
       if (this.sO[d] === 0) {
         this.sO[d] = 1;
-        // cell i empty
-        if (i < this.n && this.snap[i] !== FILLED && ca[j * W + i + 1] > 0) {
-          this.mark[i] = EMPTY;
-          this.sA[d] = 1;
-          if (j === this.m && i + 1 === this.n) return this.emit(out, budget);
-          this.push(j, i + 1);
-          continue;
-        }
-      }
-      if (this.sO[d] === 1) {
-        this.sO[d] = 2;
-        // block j at [i, e), the separator after it empty
+        // block j at [i, e), the separator after it empty -- tried first,
+        // since these puzzles are over half filled and the first arrangement
+        // walked is the one the branch pays a whole subtree for
         if (j < this.m && i < this.n) {
           const e = i + this.blocks[j];
           if (e <= this.n && this.nf[e] === this.nf[i]) {
@@ -674,6 +665,17 @@ class Arranger {
               continue;
             }
           }
+        }
+      }
+      if (this.sO[d] === 1) {
+        this.sO[d] = 2;
+        // cell i empty
+        if (i < this.n && this.snap[i] !== FILLED && ca[j * W + i + 1] > 0) {
+          this.mark[i] = EMPTY;
+          this.sA[d] = 1;
+          if (j === this.m && i + 1 === this.n) return this.emit(out, budget);
+          this.push(j, i + 1);
+          continue;
         }
       }
       this.sp--; // both options tried: back up

@@ -352,44 +352,37 @@ function pick(p: Puzzle, b: Uint8Array, budget: Budget): number {
   return mid;
 }
 
-// A value whose row or column cannot be finished is a fact.  Only the two
-// lines the cell sits on are solved, so a whole pass over the board costs about
-// what a dozen full propagations would.
+// A value that makes the rest of the board impossible is a fact, and the only
+// way to see it is to take the value and propagate everywhere.  A trial costs
+// one propagation from the two lines the cell crosses, so a pass over the open
+// cells is affordable; the ledger still caps it.
 // -1 contradiction, 0 nothing deduced, 1 a cell decided.
-function localProbe(p: Puzzle, b: Uint8Array, budget: Budget): number {
+function deepProbe(p: Puzzle, b: Uint8Array, budget: Budget, limit: number): number {
   let progress = 0;
+  let tried = 0;
   for (let at = 0; at < p.cells; at++) {
     if (b[at] !== UND) continue;
-    if (!budget.left()) return progress;
+    if (tried >= limit || !budget.left()) return progress;
+    tried++;
     const y = (at / p.w) | 0;
-    const x = at - y * p.w;
-    let canFill = false;
-    let canEmpty = false;
-    for (const v of [FILLED, EMPTY]) {
-      const t = b.slice();
-      t[at] = v;
-      CHANGED.length = 0;
-      const r1 = line(t, p.rowIdx[y], p.rows[y], p.w, budget, CHANGED);
-      if (r1 >= 0) {
-        CHANGED.length = 0;
-        const r2 = line(t, p.colIdx[x], p.cols[x], p.h, budget, CHANGED);
-        if (r2 >= 0) {
-          if (v === FILLED) canFill = true;
-          else canEmpty = true;
-        }
-      }
-      if (!budget.left()) break;
-    }
-    if (!budget.left()) return progress; // a half-tested cell proves nothing
-    if (!canFill && !canEmpty) return -1;
-    if (!canFill) {
+    const seeds = [y, p.h + (at - y * p.w)];
+    const f = b.slice();
+    f[at] = FILLED;
+    const fillOk = propagate(p, f, budget, seeds) >= 0;
+    if (!budget.left()) return progress;
+    const e = b.slice();
+    e[at] = EMPTY;
+    const emptyOk = propagate(p, e, budget, seeds) >= 0;
+    if (!budget.left()) return progress;
+    if (!fillOk && !emptyOk) return -1;
+    if (!fillOk) {
       b[at] = EMPTY;
       progress = 1;
-      DIRTY.push(y, p.h + x);
-    } else if (!canEmpty) {
+      DIRTY.push(y, p.h + seeds[1]);
+    } else if (!emptyOk) {
       b[at] = FILLED;
       progress = 1;
-      DIRTY.push(y, p.h + x);
+      DIRTY.push(y, p.h + seeds[1]);
     }
   }
   return progress;
@@ -408,7 +401,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       if (solved(p, b)) return 1;
       if (!budget.left()) return 0;
       DIRTY.length = 0;
-      const d = localProbe(p, b, budget);
+      const d = deepProbe(p, b, budget, 4000);
       if (d < 0) return -1;
       if (d === 0) break;
       start = DIRTY.slice();

@@ -63,7 +63,7 @@ jobs:
             rm -rf /input/* /output/*
             cp -r "$d" /input/
             t0=$SECONDS
-            node main.ts > /tmp/one.log 2>&1
+            node main.ts >> "$R" 2>&1
             rc=$?
             took=$((SECONDS - t0))
             verdict=$(node tools/check.mjs /input /output | head -1)

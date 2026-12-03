@@ -40,6 +40,8 @@ const PROBE_LINES_NODE_CHEAP = 3;
 const PROBE_CELLS_NODE_CHEAP = 96;
 const ARR_MAX = 32; // branch by whole arrangements up to here, by cell beyond
 const NODE_DEEP_GATE = 512; // a node probes deep only up to this branch width
+const NODE_CHEAP_GATE = 1000000; // a node cheap-probes only up to this width
+const ROOT_PROBE_GATE = 1000000000; // the root skips probing past this width
 const PROBE_CAP_NUM = 70; // the root's probing tiers stop at this % of the share
 const NODE_PROBE_CAP_NUM = 85; // a node's deep probing stops at this % of the share
 
@@ -167,19 +169,18 @@ function parse(text: string): Puzzle {
   };
 }
 
-// Counts saturate here: only zero, positive and the order of small counts
-// matter, and an exact count past CAP is out of reach of Float64 anyway.
-const CAP = 1e15;
+// Counts run uncapped: a line's arrangements top out near 2^(n-1), far inside
+// Float64, so two lines that differ by ten orders of magnitude compare
+// honestly -- that ordering is what steers the search on wide boards, where
+// every count used to hit the cap and the heuristics went blind.  Exactness
+// has its own line: integers up to EXACT_MAX are exact in Float64, and only
+// there does an equality between counts mean what it says.
+const EXACT_MAX = 9e15;
 let LC = 0; // the last line solve's arrangement count
 let LCOK = false; // LC is the count of the line just solved
-let SAT = false; // a count hit CAP: empty-forcing deductions are off
 
 function add(arr: Float64Array, o: number, v: number): void {
-  const s = arr[o] + v;
-  if (s >= CAP) {
-    SAT = true;
-    arr[o] = CAP;
-  } else arr[o] = s;
+  arr[o] += v;
 }
 
 // One line counted exactly: LC is left the number of arrangements consistent
@@ -222,7 +223,6 @@ function line(
   }
   if (!open) {
     if (!budget.spend(n + 2)) return 1;
-    SAT = false;
     LC = 1;
     LCOK = true;
     return 0;
@@ -230,7 +230,6 @@ function line(
   if (!budget.spend(size * 7 + n + 8)) return 1; // out of budget: decide nothing
   const sc = SCRATCH;
   sc.take(n, size);
-  SAT = false;
   const A = sc.GA;
   const Bf = sc.GB;
   const CA = sc.GC;
@@ -278,10 +277,6 @@ function line(
           if (j === m - 1) v += 1;
         } else if (canEmpty(e)) v += CA[(j + 1) * W + e + 1];
       }
-      if (v >= CAP) {
-        SAT = true;
-        v = CAP;
-      }
       CA[j * W + i] = v;
     }
   }
@@ -298,18 +293,17 @@ function line(
       const a = A[j * W + i] + Bf[j * W + i];
       if (a === 0) continue;
       s += a * CA[j * W + i + 1];
-      if (s >= CAP) {
-        SAT = true;
-        s = CAP;
-      }
     }
     if (sOut !== null) sOut[i] = s;
     if (b[at] !== UND) continue;
+    // Both tests are exact: s is a sum of products of positive counts, so it
+    // is zero only when every term is, and the equality with total means what
+    // it says only while the counts stay inside Float64's exact integers.
     if (s === 0) {
       b[at] = FILLED;
       changed.push(at);
       changedAny = 1;
-    } else if (!SAT && s === total) {
+    } else if (total <= EXACT_MAX && s === total) {
       b[at] = EMPTY;
       changed.push(at);
       changedAny = 1;
@@ -366,11 +360,7 @@ function propagate(
     let r: number;
     if (k < p.h) r = line(b, p.rowIdx[k], p.rows[k], p.w, budget, CHANGED, store ? p.sRow[k] : null);
     else r = line(b, p.colIdx[k - p.h], p.cols[k - p.h], p.h, budget, CHANGED, store ? p.sCol[k - p.h] : null);
-    if (store && LCOK) {
-      p.cnt[k] = LC;
-      if (k < p.h) p.satR[k] = SAT ? 1 : 0;
-      else p.satC[k - p.h] = SAT ? 1 : 0;
-    }
+    if (store && LCOK) p.cnt[k] = LC;
     if (r < 0) return -1;
     if (r === 0) continue;
     const row = k < p.h;
@@ -624,7 +614,7 @@ class Arranger {
             if (j === m - 1) v += 1;
           } else if (this.ne[e + 1] === this.ne[e]) v += ca[(j + 1) * W + e + 1];
         }
-        ca[j * W + i] = v >= CAP ? CAP : v;
+        ca[j * W + i] = v;
       }
     }
     this.sJ = new Int32Array(n + 2);
@@ -751,6 +741,13 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       // probing; what is left goes to the search.  Without the cap the tiers
       // trickle a cell a pass and the search never gets a turn.
       if (budget.used - budget.start >= probeCap) break;
+      // A board whose tightest line is still worth over ROOT_PROBE_GATE
+      // arrangements is individually loose: its lines refute almost nothing,
+      // and a probing pass there is pure spend.  The search tightens the
+      // board, and probing wakes up at the nodes once the counts come down.
+      sc = scanLines(p, b, budget, PROBE_LINES_ROOT, PROBE_CELLS_ROOT);
+      if (sc === null) return 0;
+      if (sc.count > ROOT_PROBE_GATE) break;
       // tier 1: every open cell against its own two lines
       const all = openCells(p, b, budget);
       if (all === null) return 0;
@@ -785,15 +782,19 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
       }
       break;
     }
-    // a node: the tightest lines, cheap then deep, before branching
+    // a node: the tightest lines, cheap then deep, before branching -- but
+    // only while the board is tight enough for a two-line refutation to have
+    // any chance; on a loose board the passes are pure spend
     sc = scanLines(p, b, budget, PROBE_LINES_NODE_CHEAP, PROBE_CELLS_NODE_CHEAP);
     if (sc === null) return 0;
-    DIRTY.length = 0;
-    d = probePass(p, b, budget, sc.cells, false);
-    if (d < 0) return -1;
-    if (d === 1) {
-      start = DIRTY.slice();
-      continue;
+    if (sc.count <= NODE_CHEAP_GATE) {
+      DIRTY.length = 0;
+      d = probePass(p, b, budget, sc.cells, false);
+      if (d < 0) return -1;
+      if (d === 1) {
+        start = DIRTY.slice();
+        continue;
+      }
     }
     sc = scanLines(p, b, budget, PROBE_LINES_NODE, PROBE_CELLS_NODE);
     if (sc === null) return 0;

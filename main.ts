@@ -18,9 +18,6 @@ const FILLED = 2;
 
 // Work units for the whole set; a unit is one state of one line's DP.
 const TOTAL = 800000000;
-// No single instance may take more than this share of it, so one hard board
-// cannot starve the nine after it.
-const PER_PUZZLE = 0.35;
 
 type Puzzle = {
   w: number;
@@ -455,34 +452,38 @@ function dirs(dir: string): string[] {
 
 function main(): void {
   const list = dirs(IN);
-  const work: { id: string; text: string }[] = [];
+  const work: { id: string; p: Puzzle }[] = [];
+  let areaLeft = 0;
   for (const id of list) {
-    try {
-      work.push({ id, text: readFileSync(`${IN}/${id}/puzzle.txt`, "utf8") });
-    } catch {
-      // an instance with no puzzle is not this program's to answer
-    }
-  }
-  // the shared ledger: what one board leaves over, the next one spends
-  const ledger = new Budget(TOTAL, 0, TOTAL);
-  const cap = Math.floor(TOTAL * PER_PUZZLE);
-  for (const item of work) {
-    const p = parse(item.text);
     let text = "";
-    if (p.cells > 0) {
-      const budget = new Budget(TOTAL, ledger.used, cap);
-      budget.used = ledger.used;
-      const b = new Uint8Array(p.cells);
-      try {
-        search(p, b, budget, 0, null);
-      } catch {
-        // an answer in the right format beats none, whatever happened
-      }
-      ledger.used = budget.used;
-      text = render(p, b);
+    try {
+      text = readFileSync(`${IN}/${id}/puzzle.txt`, "utf8");
+    } catch {
+      continue; // an instance with no puzzle is not this program's to answer
     }
+    const p = parse(text);
+    if (p.cells <= 0) continue;
+    work.push({ id, p });
+    areaLeft += p.cells;
+  }
+  // Each instance gets its share of the ledger by size up front, so a board
+  // that cannot be finished spends only its own share and the rest still run.
+  const ledger = new Budget(TOTAL, 0, TOTAL);
+  for (const item of work) {
+    const p = item.p;
+    const share = Math.max(2000000, Math.floor((TOTAL * p.cells) / Math.max(1, areaLeft)));
+    areaLeft -= p.cells;
+    const budget = new Budget(TOTAL, ledger.used, share);
+    budget.used = ledger.used;
+    const b = new Uint8Array(p.cells);
+    try {
+      search(p, b, budget, 0, null);
+    } catch {
+      // an answer in the right format beats none, whatever happened
+    }
+    ledger.used = budget.used;
     mkdirSync(`${OUT}/${item.id}`, { recursive: true });
-    writeFileSync(`${OUT}/${item.id}/solution.txt`, text);
+    writeFileSync(`${OUT}/${item.id}/solution.txt`, render(p, b));
   }
 }
 

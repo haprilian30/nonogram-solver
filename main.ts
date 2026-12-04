@@ -604,7 +604,13 @@ function lineMarginals(
 // deterministically between attempts, a flat attempt is dropped after three
 // sweeps, and a grid is only kept when it truly satisfies every clue.
 // 1 solved, 0 given up.
-function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
+function relax(
+  p: Puzzle,
+  b: Uint8Array,
+  budget: Budget,
+  attempts: number,
+  sweeps: number,
+): number {
   const x = new Float64Array(p.cells);
   const grid = new Uint8Array(p.cells);
   for (let i = 0; i < p.cells; i++) {
@@ -612,7 +618,7 @@ function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
     x[i] = v === FILLED ? 1 : v === EMPTY ? 0 : 0.5;
   }
   let seed = 0x9e3779b9;
-  for (let attempt = 0; attempt < RELAX_ATTEMPTS; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) {
       for (let i = 0; i < p.cells; i++) {
         if (b[i] !== UND) continue;
@@ -622,7 +628,7 @@ function relax(p: Puzzle, b: Uint8Array, budget: Budget): number {
       }
     }
     let still = 0;
-    for (let sweep = 0; sweep < RELAX_SWEEPS; sweep++) {
+    for (let sweep = 0; sweep < sweeps; sweep++) {
       if (!budget.left()) return 0;
       // the step decays over the attempt: full jumps oscillate on the hard
       // boards, half-steps settle
@@ -904,7 +910,7 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
   // left it, and once more after the probing has tightened it as far as it
   // goes.  It must not re-run on every tier cycle -- its spend would starve
   // the tiers that it is meant to spare.
-  if (depth === 0 && relax(p, b, budget) === 1) return 1;
+  if (depth === 0 && relax(p, b, budget, 3, 100) === 1) return 1;
   const probeCap = Math.floor((budget.cap * PROBE_CAP_NUM) / 100);
   const nodeProbeCap = Math.floor((budget.cap * NODE_PROBE_CAP_NUM) / 100);
   let start = seeds;
@@ -993,9 +999,10 @@ function search(p: Puzzle, b: Uint8Array, budget: Budget, depth: number, seeds: 
     }
     break;
   }
-  // A second relaxation on the tightened board, root only: the probing has
-  // pinned what it could, and a fixed point may now be within reach.
-  if (depth === 0 && relax(p, b, budget) === 1) return 1;
+  // A second, heavier relaxation on the tightened board, root only: the
+  // probing has pinned what it could and the search has committed whole
+  // lines, so the remainder is small enough for the marginals to settle.
+  if (depth === 0 && relax(p, b, budget, 10, 140) === 1) return 1;
   // Branch on the tightest line, and let the mode rest on the count the
   // Arranger itself just computed from the grid as it stands: a stored count
   // is only ever a floor, and branching on one that lies low is how a whole

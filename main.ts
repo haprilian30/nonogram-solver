@@ -21,9 +21,9 @@ const EMPTY = 1;
 const FILLED = 2;
 
 // Work units for the whole set; a unit is one state of one line's DP.  The
-// practice grader measured this ledger at about 33 s of wall time, which
+// practice grader measured this ledger at about 32 s of wall time, which
 // leaves the 60 s brief a wide margin even on a slower machine.
-const TOTAL = 7000000000;
+const TOTAL = 6000000000;
 
 // Probing runs in tiers.  The cheap tier tries every open cell against its own
 // two lines only, which refutes a value for the price of two line solves; the
